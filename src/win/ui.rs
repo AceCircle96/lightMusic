@@ -1,8 +1,8 @@
 //! Main window: plain default Win32 controls, CoopAndreas-Server style,
 //! arranged like Apple Music (square cover left, title/artist right,
-//! transport below, plain text list). Visual style unchanged: default
-//! controls on white, no theme/blur/cards. The list is owner-drawn only
-//! so each row can show a 32x32 album thumbnail beside its text.
+//! transport below, plain text list). Visual style unchanged: plain
+//! controls in Light or Dark, no blur/cards. The list is owner-drawn
+//! only so each row can show a 32x32 album thumbnail beside its text.
 
 use super::art;
 use super::login::{open_login_dialog, WM_LOGIN_DONE};
@@ -10,6 +10,7 @@ use super::settings::{
     open_settings_dialog, post_clear_result, WM_CLEAR_CACHE, WM_SETTINGS_CHANGED,
 };
 use super::player::{Player, WM_PLAYER_ENDED, WM_PLAYER_ERROR};
+use super::theme as win_theme;
 use super::dpapi;
 use super::log;
 use crate::model::{ListItem, PlaylistEntry, Session, Song};
@@ -636,6 +637,9 @@ impl App {
     fn apply_settings(&mut self, settings: Settings) {
         self.settings = settings;
         save_settings(settings);
+        // Invalidate-only repaint, so this is safe while the
+        // settings dialog (modal) is still open.
+        unsafe { win_theme::apply(self.hwnd, settings.theme) };
         let current = self.current_stem.lock().ok().and_then(|g| g.clone());
         if let Ok(mut ram) = self.ram_cache.lock() {
             ram.set_limit(settings.cache_limit.bytes(), current.as_deref());
@@ -811,13 +815,25 @@ impl App {
             ListItem::Playlist(pl) => (pl.display(), pl.thumbnail_url.clone()),
         };
         let selected = dis.itemState.0 & ODS_SELECTED.0 != 0;
+        let theme = win_theme::current();
+        let palette = theme.palette();
         unsafe {
-            let bg = if selected {
+            // Dark selection needs its own brush (deleted after
+            // the fill); everything else reuses cached/system ones.
+            let mut owned_bg = None;
+            let bg = if selected && theme.is_dark() {
+                let brush = CreateSolidBrush(win_theme::color(palette.selection));
+                owned_bg = Some(brush);
+                brush
+            } else if selected {
                 GetSysColorBrush(COLOR_HIGHLIGHT)
             } else {
-                GetSysColorBrush(COLOR_WINDOW)
+                win_theme::background_brush(theme)
             };
             let _ = FillRect(dis.hDC, &dis.rcItem, bg);
+            if let Some(brush) = owned_bg {
+                let _ = DeleteObject(brush.into());
+            }
             // Cover box at left, vertically centered.
             let box_x = dis.rcItem.left + 4;
             let box_y = dis.rcItem.top + (ROW_H - 32) / 2;
@@ -831,7 +847,11 @@ impl App {
                     let _ = DeleteDC(mem);
                 }
                 None => {
-                    let gray = CreateSolidBrush(windows::Win32::Foundation::COLORREF(GetSysColor(COLOR_GRAYTEXT)));
+                    let gray = CreateSolidBrush(if theme.is_dark() {
+                        win_theme::color(palette.placeholder)
+                    } else {
+                        windows::Win32::Foundation::COLORREF(GetSysColor(COLOR_GRAYTEXT))
+                    });
                     let r = RECT {
                         left: box_x,
                         top: box_y,
@@ -845,11 +865,19 @@ impl App {
             let _ = SetBkMode(dis.hDC, TRANSPARENT);
             let _ = SetTextColor(
                 dis.hDC,
-                windows::Win32::Foundation::COLORREF(GetSysColor(if selected {
-                    COLOR_HIGHLIGHTTEXT
+                if theme.is_dark() {
+                    win_theme::color(if selected {
+                        palette.selection_text
+                    } else {
+                        palette.text
+                    })
                 } else {
-                    COLOR_WINDOWTEXT
-                })),
+                    windows::Win32::Foundation::COLORREF(GetSysColor(if selected {
+                        COLOR_HIGHLIGHTTEXT
+                    } else {
+                        COLOR_WINDOWTEXT
+                    }))
+                },
             );
             let mut text_rect = RECT {
                 left: box_x + 40,
@@ -1024,6 +1052,8 @@ unsafe extern "system" fn wndproc(
 ) -> LRESULT {
     match msg {
         WM_CREATE => {
+            let settings = load_settings();
+            win_theme::apply(hwnd, settings.theme);
             let search_edit = make_control(
                 hwnd,
                 w!("EDIT"),
@@ -1032,12 +1062,12 @@ unsafe extern "system" fn wndproc(
                 12, 12, 420, 26, ID_SEARCH_EDIT,
             );
             let _ = SetWindowSubclass(search_edit, Some(edit_subclass), 1, 0);
-            make_control(hwnd, w!("BUTTON"), "Search", WINDOW_STYLE(BS_PUSHBUTTON as u32), 440, 12, 70, 26, ID_SEARCH_BTN);
-            make_control(hwnd, w!("BUTTON"), "My Playlists", WINDOW_STYLE(BS_PUSHBUTTON as u32), 518, 12, 110, 26, ID_PLAYLISTS_BTN);
-            make_control(hwnd, w!("BUTTON"), "QR Login", WINDOW_STYLE(BS_PUSHBUTTON as u32), 636, 12, 92, 26, ID_LOGIN_BTN);
-            make_control(hwnd, w!("BUTTON"), "Settings", WINDOW_STYLE(BS_PUSHBUTTON as u32), 636, 12, 92, 26, ID_SETTING_BTN);
+            make_control(hwnd, w!("BUTTON"), "Search", WINDOW_STYLE(BS_OWNERDRAW as u32), 440, 12, 70, 26, ID_SEARCH_BTN);
+            make_control(hwnd, w!("BUTTON"), "My Playlists", WINDOW_STYLE(BS_OWNERDRAW as u32), 518, 12, 110, 26, ID_PLAYLISTS_BTN);
+            make_control(hwnd, w!("BUTTON"), "QR Login", WINDOW_STYLE(BS_OWNERDRAW as u32), 636, 12, 92, 26, ID_LOGIN_BTN);
+            make_control(hwnd, w!("BUTTON"), "Settings", WINDOW_STYLE(BS_OWNERDRAW as u32), 636, 12, 92, 26, ID_SETTING_BTN);
             let account_label = make_control(hwnd, w!("STATIC"), "", WINDOW_STYLE::default(), 12, 44, 600, 20, ID_ACCOUNT);
-            make_control(hwnd, w!("BUTTON"), "Logout", WINDOW_STYLE(BS_PUSHBUTTON as u32), 636, 40, 92, 24, ID_LOGOUT_BTN);
+            make_control(hwnd, w!("BUTTON"), "Logout", WINDOW_STYLE(BS_OWNERDRAW as u32), 636, 40, 92, 24, ID_LOGOUT_BTN);
             let list = make_control(
                 hwnd,
                 w!("LISTBOX"),
@@ -1084,10 +1114,10 @@ unsafe extern "system" fn wndproc(
             }
             let artist_label = make_control(hwnd, w!("STATIC"), "", WINDOW_STYLE::default(), 144, 438, 560, 22, ID_ARTIST);
             make_control(hwnd, w!("STATIC"), "", WINDOW_STYLE::default(), 12, 594, 716, 20, ID_NOW);
-            make_control(hwnd, w!("BUTTON"), "<<", WINDOW_STYLE(BS_PUSHBUTTON as u32), 144, 470, 60, 28, ID_PREV);
-            let play_btn = make_control(hwnd, w!("BUTTON"), "Play", WINDOW_STYLE(BS_PUSHBUTTON as u32), 212, 470, 90, 28, ID_PLAY);
-            make_control(hwnd, w!("BUTTON"), ">>", WINDOW_STYLE(BS_PUSHBUTTON as u32), 310, 470, 60, 28, ID_NEXT);
-            make_control(hwnd, w!("BUTTON"), "Open / Play", WINDOW_STYLE(BS_PUSHBUTTON as u32), 378, 470, 110, 28, ID_OPEN_BTN);
+            make_control(hwnd, w!("BUTTON"), "<<", WINDOW_STYLE(BS_OWNERDRAW as u32), 144, 470, 60, 28, ID_PREV);
+            let play_btn = make_control(hwnd, w!("BUTTON"), "Play", WINDOW_STYLE(BS_OWNERDRAW as u32), 212, 470, 90, 28, ID_PLAY);
+            make_control(hwnd, w!("BUTTON"), ">>", WINDOW_STYLE(BS_OWNERDRAW as u32), 310, 470, 60, 28, ID_NEXT);
+            make_control(hwnd, w!("BUTTON"), "Open / Play", WINDOW_STYLE(BS_OWNERDRAW as u32), 378, 470, 110, 28, ID_OPEN_BTN);
             let seek = make_control(hwnd, w!("msctls_trackbar32"), "", WINDOW_STYLE(TBS_HORZ as u32), 144, 510, 440, 28, ID_SEEK);
             let _ = send_msg(seek, TBM_SETRANGE, WPARAM(1), LPARAM((1000 << 16) as isize));
             // Click lands under the cursor (no stock page-step).
@@ -1097,9 +1127,9 @@ unsafe extern "system" fn wndproc(
             let _ = send_msg(volume, TBM_SETRANGE, WPARAM(1), LPARAM((100 << 16) as isize));
             let _ = send_msg(volume, TBM_SETPOS, WPARAM(1), LPARAM(80));
             let _ = SetWindowSubclass(volume, Some(slider_subclass), 3, 100 | (1 << 16));
-            let settings = load_settings();
             let status_label = make_control(hwnd, w!("STATIC"), "Ready.", WINDOW_STYLE::default(), 296, 550, 392, 40, ID_STATUS);
 
+            win_theme::apply(hwnd, settings.theme);
             log::log("wm_create: controls created");
             let session = dpapi::load();
             log::log(if session.is_some() {
@@ -1164,6 +1194,15 @@ unsafe extern "system" fn wndproc(
             log::log("wm_create: done");
             LRESULT(0)
         }
+        WM_ERASEBKGND => match win_theme::erase_background(hwnd, wparam) {
+            Some(result) => result,
+            None => DefWindowProcW(hwnd, msg, wparam, lparam),
+        },
+        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORBTN
+        | WM_CTLCOLORDLG | WM_CTLCOLORSCROLLBAR => match win_theme::ctl_color(msg, wparam) {
+            Some(result) => result,
+            None => DefWindowProcW(hwnd, msg, wparam, lparam),
+        },
         WM_SIZE => {
             APP.with(|a| {
                 if let Ok(guard) = a.try_borrow() {
@@ -1194,7 +1233,13 @@ unsafe extern "system" fn wndproc(
             let code = ((wparam.0 >> 16) & 0xffff) as u32;
             if id == ID_LOGIN_BTN {
                 // Creates/shows a window: never while APP is borrowed.
-                open_login_dialog(hwnd);
+                let theme = APP.with(|a| {
+                    a.try_borrow()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|app| app.settings.theme))
+                        .unwrap_or_default()
+                });
+                open_login_dialog(hwnd, theme);
                 return LRESULT(0);
             }
             if id == ID_SETTING_BTN {
@@ -1313,7 +1358,9 @@ unsafe extern "system" fn wndproc(
                 });
                 return LRESULT(1);
             }
-            LRESULT(0)
+            // Every other owner-drawn control is a push button.
+            win_theme::draw_button(dis);
+            LRESULT(1)
         }
         WM_UI_MSG => {
             let msg = *Box::from_raw(lparam.0 as *mut UiMsg);
