@@ -97,6 +97,17 @@ class MainActivity : Activity(), PlayerController.Listener {
         handler.post(tick)
     }
 
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == 2 && resultCode == RESULT_OK) {
+            session = SessionStore.load(this)
+            refreshAccount()
+            status("Logged in.")
+            showLibrary()
+        }
+    }
+
     override fun onDestroy() {
         handler.removeCallbacks(tick)
         if (PlayerController.listener === this) PlayerController.listener = null
@@ -187,6 +198,7 @@ class MainActivity : Activity(), PlayerController.Listener {
         root.addView(
             row(
                 weighted(accountLabel, 3f),
+                button("Login") { startActivityForResult(Intent(this, LoginActivity::class.java), 2) },
                 button("QR Login") { showQrLogin() },
                 button("Settings") { showSettings() },
             )
