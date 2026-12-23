@@ -12,5 +12,6 @@ Features:
 - Windows media panel support: title, artist, and album art on the lock screen and volume overlay, with working prev/pause/next and keyboard media keys.
 - Discord Rich Presence: your profile shows "Listening to lightMusic" with song, artist, cover, and progress while Discord desktop is running. Can be turned off in Settings.
 - Shuffle and Repeat (Off / All / One) next to the play controls, plus Space for play/pause and arrow keys for prev/next.
+- Lyrics button: plain lyrics of the playing (or selected) song from YouTube Music, with source credit.
 
 Download lightMusic.exe below — that's the only file you need. QR Login needs SimpMusic on your phone on the same WiFi.
