@@ -80,6 +80,7 @@ class MainActivity : Activity(), PlayerController.Listener {
         super.onCreate(savedInstanceState)
         settings = Settings(this)
         session = SessionStore.load(this)
+        OAuth.onRefreshed = { refreshed -> SessionStore.save(this, refreshed) }
         dark = when (settings.theme) {
             ThemeChoice.LIGHT -> false
             ThemeChoice.DARK -> true
@@ -191,16 +192,18 @@ class MainActivity : Activity(), PlayerController.Listener {
             row(
                 weighted(searchEdit, 3f),
                 button("Search") { doSearch() },
-                button("Playlists") { showLibrary() },
             )
         )
         accountLabel = label("", 13f, muted)
+        root.addView(accountLabel)
         root.addView(
             row(
-                weighted(accountLabel, 3f),
-                button("Login") { startActivityForResult(Intent(this, LoginActivity::class.java), 2) },
-                button("QR Login") { showQrLogin() },
-                button("Settings") { showSettings() },
+                weighted(button("Playlists") { showLibrary() }),
+                weighted(button("Login") {
+                    startActivityForResult(Intent(this, LoginActivity::class.java), 2)
+                }),
+                weighted(button("QR Login") { showQrLogin() }),
+                weighted(button("Settings") { showSettings() }),
             )
         )
 

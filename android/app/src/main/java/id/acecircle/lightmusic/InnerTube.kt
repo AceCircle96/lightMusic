@@ -92,8 +92,12 @@ object InnerTube {
         if (session != null) {
             out["X-Goog-Authuser"] = session.authUser.toString()
             if (!session.pageId.isNullOrEmpty()) out["X-Goog-Pageid"] = session.pageId
-            out["Cookie"] = session.cookie
-            sapisidHash(session.cookie, epochSecs)?.let { out["Authorization"] = it }
+            if (session.accessToken.isNotEmpty()) {
+                out["Authorization"] = "Bearer ${session.accessToken}"
+            } else {
+                out["Cookie"] = session.cookie
+                sapisidHash(session.cookie, epochSecs)?.let { out["Authorization"] = it }
+            }
         }
         return out
     }
