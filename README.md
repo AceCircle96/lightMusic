@@ -9,6 +9,9 @@ deliberately simple: plain default controls, no decoration.
 Target: under 150 MB RAM on a Celeron N4500 / 8 GB / Windows 10 laptop
 (measured around 9–15 MB while playing).
 
+Note: this project is vibecoded — built with an AI assistant, tested
+live on real hardware along the way.
+
 ## How to use
 
 1. Run `lightMusic.exe`. That is the only file you need: yt-dlp is
