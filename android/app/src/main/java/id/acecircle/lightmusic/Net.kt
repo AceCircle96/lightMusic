@@ -54,17 +54,14 @@ object Net {
         body: JSONObject,
         session: Session?,
     ): JSONObject {
-        if (session != null) {
-            try {
-                OAuth.refreshIfNeeded(session)
-            } catch (e: Exception) {
-                // Fall through with the existing token/cookie.
-            }
-        }
+        // TV-client OAuth tokens are rejected by WEB_REMIX
+        // (HTTP 400); only cookie sessions authenticate here.
+        // OAuth account data goes through DataApi instead.
+        val authSession = session?.takeIf { it.cookie.isNotEmpty() }
         val v = postJson(
             InnerTube.endpointUrl(endpoint),
             body,
-            InnerTube.headers(session, epochSecs())
+            InnerTube.headers(authSession, epochSecs())
         )
         InnerTube.extractVisitorData(v)?.let { visitorData = it }
         return v
