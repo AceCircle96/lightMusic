@@ -983,6 +983,13 @@ unsafe extern "system" fn slider_subclass(
     _id: usize,
     data: usize,
 ) -> LRESULT {
+    // Themed trackbars can keep a stale white background after a
+    // theme switch; erase with the theme background ourselves.
+    if msg == WM_ERASEBKGND {
+        if let Some(result) = win_theme::erase_background(hwnd, wparam) {
+            return result;
+        }
+    }
     let dragging = GetCapture() == hwnd;
     let is_down = msg == WM_LBUTTONDOWN;
     let is_move = msg == WM_MOUSEMOVE && dragging && (wparam.0 & 0x0001) != 0;

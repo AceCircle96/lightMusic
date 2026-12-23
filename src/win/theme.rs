@@ -113,6 +113,10 @@ unsafe extern "system" fn theme_child(child: HWND, lparam: LPARAM) -> BOOL {
         if let Some(name) = name {
             let _ = SetWindowTheme(child, name, PCWSTR::null());
         }
+        // Force a full erase+repaint of every child so controls
+        // that cache their background (trackbar sliders) do not
+        // keep the previous theme's white rectangle.
+        let _ = InvalidateRect(Some(child), None, true);
     }
     BOOL(1)
 }
