@@ -3,6 +3,7 @@ pub mod dpapi;
 pub mod ips;
 pub mod log;
 pub mod login;
+pub mod lyrics;
 pub mod player;
 pub mod settings;
 pub mod smtc;

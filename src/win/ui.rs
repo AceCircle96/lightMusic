@@ -7,6 +7,7 @@
 
 use super::art;
 use super::login::{open_login_dialog, WM_LOGIN_DONE};
+use super::lyrics::open_lyrics_dialog;
 use super::settings::{
     open_settings_dialog, post_clear_result, WM_CLEAR_CACHE, WM_SETTINGS_CHANGED,
 };
@@ -65,6 +66,7 @@ const ID_ART: i32 = 117;
 const ID_TITLE: i32 = 118;
 const ID_ARTIST: i32 = 119;
 const ID_SETTING_BTN: i32 = 120;
+const ID_LYRICS_BTN: i32 = 121;
 
 fn config_path() -> Option<std::path::PathBuf> {
     Some(super::data_dir()?.join("config.txt"))
@@ -1511,6 +1513,7 @@ impl App {
             mv(self.play_btn, 212, ny + 72, 90, 28);
             mv(GetDlgItem(Some(self.hwnd), ID_NEXT).unwrap_or_default(), 310, ny + 72, 60, 28);
             mv(GetDlgItem(Some(self.hwnd), ID_OPEN_BTN).unwrap_or_default(), 378, ny + 72, 110, 28);
+            mv(GetDlgItem(Some(self.hwnd), ID_LYRICS_BTN).unwrap_or_default(), 496, ny + 72, 90, 28);
             mv(self.seek, 144, ny + 112, w - 316, 28);
             mv(self.time_label, w - 160, ny + 116, 148, 20);
             mv(self.volume, 144, ny + 148, 140, 28);
@@ -1694,6 +1697,7 @@ unsafe extern "system" fn wndproc(
             let play_btn = make_control(hwnd, w!("BUTTON"), "Play", WINDOW_STYLE(BS_PUSHBUTTON as u32), 212, 470, 90, 28, ID_PLAY);
             make_control(hwnd, w!("BUTTON"), ">>", WINDOW_STYLE(BS_PUSHBUTTON as u32), 310, 470, 60, 28, ID_NEXT);
             make_control(hwnd, w!("BUTTON"), "Open / Play", WINDOW_STYLE(BS_PUSHBUTTON as u32), 378, 470, 110, 28, ID_OPEN_BTN);
+            make_control(hwnd, w!("BUTTON"), "Lyrics", WINDOW_STYLE(BS_PUSHBUTTON as u32), 496, 470, 90, 28, ID_LYRICS_BTN);
             let seek = make_control(hwnd, w!("msctls_trackbar32"), "", WINDOW_STYLE(TBS_HORZ as u32), 144, 510, 440, 28, ID_SEEK);
             let _ = send_msg(seek, TBM_SETRANGE, WPARAM(1), LPARAM((1000 << 16) as isize));
             // Click lands under the cursor (no stock page-step).
@@ -1820,6 +1824,28 @@ unsafe extern "system" fn wndproc(
                         .unwrap_or_default()
                 });
                 open_login_dialog(hwnd, choice);
+                return LRESULT(0);
+            }
+            if id == ID_LYRICS_BTN {
+                // Modal dialog: snapshot the current song (or the
+                // selected list song) + session, release the
+                // borrow, then open.
+                let picked = APP.with(|a| {
+                    a.try_borrow().ok().and_then(|g| {
+                        g.as_ref().and_then(|app| {
+                            let song = app.current_song().or_else(|| {
+                                app.selected_index().and_then(|idx| match app.items.get(idx) {
+                                    Some(ListItem::Song(song)) => Some(song.clone()),
+                                    _ => None,
+                                })
+                            })?;
+                            Some((song, app.session.clone()))
+                        })
+                    })
+                });
+                if let Some((song, session)) = picked {
+                    open_lyrics_dialog(hwnd, &song.title, &song.artist, song.video_id, session);
+                }
                 return LRESULT(0);
             }
             if id == ID_SETTING_BTN {
