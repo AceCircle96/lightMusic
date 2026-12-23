@@ -39,6 +39,9 @@ data class Session(
     val dataSyncId: String,
     val accountName: String,
     val accountEmail: String,
+    var accessToken: String = "",
+    var refreshToken: String = "",
+    var tokenExpiryEpochSecs: Long = 0,
 )
 
 enum class Quality(val label: String, val capBps: Int?) {
@@ -130,6 +133,9 @@ object SessionStore {
             .put("dataSyncId", session.dataSyncId)
             .put("accountName", session.accountName)
             .put("accountEmail", session.accountEmail)
+            .put("accessToken", session.accessToken)
+            .put("refreshToken", session.refreshToken)
+            .put("tokenExpiry", session.tokenExpiryEpochSecs)
             .toString()
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.ENCRYPT_MODE, key())
@@ -156,7 +162,10 @@ object SessionStore {
                 dataSyncId = json.optString("dataSyncId"),
                 accountName = json.optString("accountName"),
                 accountEmail = json.optString("accountEmail"),
-            ).takeIf { it.cookie.isNotEmpty() }
+                accessToken = json.optString("accessToken"),
+                refreshToken = json.optString("refreshToken"),
+                tokenExpiryEpochSecs = json.optLong("tokenExpiry", 0),
+            ).takeIf { it.cookie.isNotEmpty() || it.refreshToken.isNotEmpty() }
         } catch (e: Exception) {
             null
         }

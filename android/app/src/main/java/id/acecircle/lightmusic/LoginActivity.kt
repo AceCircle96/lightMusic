@@ -1,96 +1,106 @@
 package id.acecircle.lightmusic
 
-import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.Intent
+import android.graphics.Typeface
+import android.net.Uri
 import android.os.Bundle
-import android.view.ViewGroup
-import android.webkit.CookieManager
-import android.webkit.WebChromeClient
-import android.webkit.WebView
-import android.webkit.WebViewClient
+import android.os.Handler
+import android.os.Looper
+import android.view.Gravity
+import android.widget.Button
 import android.widget.LinearLayout
-import android.widget.ProgressBar
 import android.widget.TextView
 
 /**
- * Google sign-in in a WebView, the same way SimpMusic logs in on
- * the phone itself: load YouTube Music, let the user sign in,
- * then read the session cookie from the WebView cookie store.
- * Needed because SimpMusic's QR invite link cannot be opened
- * from the same phone ("This link is not supported"); QR sync
- * still works from a second phone.
+ * Device-code Google login: shows a short code, the user enters
+ * it at google.com/device in their browser (already signed in
+ * there), and we poll until YouTube approves. Google blocks
+ * sign-in inside embedded WebViews, so this is the reliable
+ * same-phone login. QR Login Sync remains for a second phone.
  */
 class LoginActivity : Activity() {
-    private lateinit var statusLabel: TextView
-    private var done = false
+    private val handler = Handler(Looper.getMainLooper())
+    @Volatile private var polling = false
 
-    @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(48, 48, 48, 48)
         }
-        statusLabel = TextView(this).apply {
-            text = "Sign in with your Google account..."
+        val instructions = TextView(this).apply {
+            text = "1. Tap \"Open google.com/device\" (or open it in any browser).\n" +
+                "2. Sign in with your Google account if asked.\n" +
+                "3. Enter this code:"
+            textSize = 16f
+        }
+        val codeLabel = TextView(this).apply {
+            text = "..."
+            textSize = 40f
+            setTypeface(typeface, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setPadding(0, 32, 0, 32)
+            setTextIsSelectable(true)
+        }
+        val statusLabel = TextView(this).apply {
+            text = "Getting a login code..."
             textSize = 15f
-            setPadding(32, 24, 32, 24)
+            gravity = Gravity.CENTER
         }
-        val progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal)
+        val openButton = Button(this).apply {
+            text = "Open google.com/device"
+            isAllCaps = false
+            isEnabled = false
+        }
+        layout.addView(instructions)
+        layout.addView(codeLabel)
+        layout.addView(openButton)
         layout.addView(statusLabel)
-        layout.addView(progress)
-
-        val cookieManager = CookieManager.getInstance()
-        cookieManager.setAcceptCookie(true)
-
-        val webView = WebView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
-            )
-            settings.javaScriptEnabled = true
-            settings.domStorageEnabled = true
-            // A desktop-ish UA avoids Google's "browser may not be
-            // secure" block for embedded WebViews.
-            settings.userAgentString = InnerTube.USER_AGENT
-            cookieManager.setAcceptThirdPartyCookies(this, true)
-            webChromeClient = object : WebChromeClient() {
-                override fun onProgressChanged(view: WebView?, newProgress: Int) {
-                    progress.progress = newProgress
-                    progress.visibility =
-                        if (newProgress >= 100) android.view.View.GONE
-                        else android.view.View.VISIBLE
-                }
-            }
-            webViewClient = object : WebViewClient() {
-                override fun onPageFinished(view: WebView?, url: String?) {
-                    checkCookie(cookieManager)
-                }
-            }
-        }
-        layout.addView(webView)
         setContentView(layout)
-        webView.loadUrl("https://music.youtube.com")
+
+        Thread {
+            try {
+                val device = OAuth.requestDeviceCode()
+                handler.post {
+                    codeLabel.text = device.userCode
+                    statusLabel.text = "Waiting for you to enter the code..."
+                    openButton.isEnabled = true
+                    openButton.setOnClickListener {
+                        startActivity(
+                            Intent(Intent.ACTION_VIEW, Uri.parse(device.verificationUrl))
+                        )
+                    }
+                }
+                polling = true
+                val deadline = System.currentTimeMillis() + device.expiresInSecs * 1000L
+                while (polling && System.currentTimeMillis() < deadline) {
+                    Thread.sleep(device.intervalSecs * 1000L)
+                    val session = OAuth.pollToken(device.deviceCode)
+                    if (session != null) {
+                        SessionStore.save(this, session)
+                        handler.post {
+                            statusLabel.text = "Logged in. Returning..."
+                            setResult(RESULT_OK)
+                            finish()
+                        }
+                        return@Thread
+                    }
+                }
+                if (polling) {
+                    handler.post {
+                        statusLabel.text = "Code expired. Go back and tap Login again."
+                    }
+                }
+            } catch (e: Exception) {
+                handler.post { statusLabel.text = "Login failed: ${e.message}" }
+            }
+        }.apply { isDaemon = true }.start()
     }
 
-    private fun checkCookie(cookieManager: CookieManager) {
-        if (done) return
-        val cookie = cookieManager.getCookie("https://music.youtube.com") ?: return
-        val hasSapisid = cookie.split(';').any {
-            val name = it.trim().substringBefore('=')
-            name == "SAPISID" || name == "__Secure-3PAPISID"
-        }
-        if (!hasSapisid) return
-        done = true
-        val session = Session(
-            cookie = cookie,
-            pageId = null,
-            authUser = 0,
-            dataSyncId = "",
-            accountName = "",
-            accountEmail = "",
-        )
-        SessionStore.save(this, session)
-        statusLabel.text = "Logged in. Returning..."
-        setResult(RESULT_OK)
-        finish()
+    override fun onDestroy() {
+        polling = false
+        super.onDestroy()
     }
 }

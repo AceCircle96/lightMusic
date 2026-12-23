@@ -54,6 +54,13 @@ object Net {
         body: JSONObject,
         session: Session?,
     ): JSONObject {
+        if (session != null) {
+            try {
+                OAuth.refreshIfNeeded(session)
+            } catch (e: Exception) {
+                // Fall through with the existing token/cookie.
+            }
+        }
         val v = postJson(
             InnerTube.endpointUrl(endpoint),
             body,
