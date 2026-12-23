@@ -45,6 +45,9 @@ Everything lives behind the **Settings** button:
 - **Cache limit** (500 MB / 1 GB / 2 GB / 5 GB): when the cache is
   full, the least recently played songs are removed first. The song
   currently playing is never removed.
+- **Theme** (Light / Dark / Device): Device follows the Windows
+  app theme and switches live when Windows does. Applies
+  immediately, no restart.
 - **Clear cache**: empties the active cache (a song currently
   playing from cache is kept until it ends).
 
@@ -76,6 +79,11 @@ next song is
 prefetched into the cache while the current one plays, so song
 changes are instant and do not stutter a game running
 alongside.
+
+While a song plays, lightMusic appears in the Windows media
+panel (lock screen / volume overlay, like a browser) with the
+song title, artist and album art; its Play/Pause/Next/Previous
+buttons and keyboard media keys control playback.
 
 Note: this app is deliberately simple — plays here are NOT recorded
 in Google History/Recap. Login is only used to read your account
@@ -133,7 +141,13 @@ release profile uses thin LTO + strip. The GitHub Actions workflow in
 dependency caching and uploads it as an artifact.
 
 Logic unit tests (InnerTube parsing, Login Sync seal/open, SAPISIDHASH,
-payload, cache, settings): `cargo test` on any host.
+payload, cache, settings, theme, media-panel mapping): `cargo test`
+on any host.
+
+The app icon (Ariq's lightning/audio-bars logo, black on a
+white rounded tile) is stored as text in `assets/icon-*.png.b64`;
+`build.rs` assembles the multi-size `.ico` resource from it, so
+no binary icon file lives in the repo.
 
 ## License
 

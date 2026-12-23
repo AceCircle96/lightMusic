@@ -1,7 +1,8 @@
 //! Main window: plain default Win32 controls, CoopAndreas-Server style,
 //! arranged like Apple Music (square cover left, title/artist right,
-//! transport below, plain text list). Visual style unchanged: default
-//! controls on white, no theme/blur/cards. The list is owner-drawn only
+//! transport below, plain text list). Visual style: plain default
+//! controls, Light/Dark/Device theme (Settings), no blur/cards.
+//! The list is owner-drawn only
 //! so each row can show a 32x32 album thumbnail beside its text.
 
 use super::art;
@@ -11,9 +12,12 @@ use super::settings::{
 };
 use super::player::{Player, WM_PLAYER_ENDED, WM_PLAYER_ERROR};
 use super::dpapi;
+use super::smtc::{Smtc, WM_SMTC_BUTTON};
+use super::theme;
 use super::log;
 use crate::model::{ListItem, PlaylistEntry, Session, Song};
 use crate::net;
+use crate::smtc::{MediaAction, PlaybackState};
 use crate::cache::{self, CacheMode, RamCache, Settings};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -23,10 +27,9 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateFontW, CreateSolidBrush, DeleteDC, DeleteObject,
-    DrawFocusRect, DrawTextW, FillRect, GetStockObject, GetSysColor, GetSysColorBrush,
-    InvalidateRect, SelectObject, SetBkMode, SetTextColor, UpdateWindow, COLOR_GRAYTEXT,
-    COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT, DEFAULT_GUI_FONT,
-    DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, HBITMAP, HFONT, SRCCOPY, TRANSPARENT,
+    DrawFocusRect, DrawTextW, FillRect, GetStockObject, InvalidateRect, SelectObject, SetBkMode,
+    SetTextColor, UpdateWindow, DEFAULT_GUI_FONT, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE,
+    DT_VCENTER, HBITMAP, HFONT, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -307,6 +310,7 @@ const ROW_H: i32 = 40;
 const THUMB_CACHE_MAX: usize = 64;
 
 const WM_UI_MSG: u32 = WM_APP + 10;
+const WM_THEME_REFRESH: u32 = WM_APP + 11;
 const TIMER_ID: usize = 1;
 
 enum UiMsg {
@@ -389,6 +393,9 @@ struct App {
     play_gen_shared: Arc<AtomicU64>,
     seeking: bool,
     settings: Settings,
+    /// Resolved dark/light currently painted (theme setting +
+    /// Windows registry for Device).
+    dark: bool,
     ram_cache: Arc<Mutex<RamCache>>,
     cache_epoch: Arc<AtomicU64>,
     cache_tx: mpsc::Sender<CacheJob>,
@@ -419,6 +426,11 @@ struct App {
     awaiting_stem: Option<String>,
     /// play_gen a prefetch was already scheduled for (no spam).
     prefetch_scheduled_gen: u64,
+    /// Windows media panel (SMTC); None if registration failed.
+    smtc: Option<Smtc>,
+    /// Last media-key/SMTC action family + when, for dedupe: one
+    /// physical press can arrive as both SMTC and WM_APPCOMMAND.
+    last_media_action: Option<(u8, std::time::Instant)>,
 }
 
 thread_local! {
@@ -503,6 +515,59 @@ fn fmt_time(secs: f64) -> String {
 impl App {
     fn status(&self, text: &str) {
         unsafe { set_text(self.status_label, text) }
+    }
+
+    fn smtc_status(&self, state: PlaybackState) {
+        if let Some(smtc) = &self.smtc {
+            smtc.set_status(state);
+        }
+    }
+
+    /// SMTC panel button / keyboard media key. Deduped per family
+    /// within 350 ms so one press never toggles twice.
+    fn media_action(&mut self, action: MediaAction) {
+        let now = std::time::Instant::now();
+        if let Some((family, at)) = self.last_media_action {
+            if family == action.family()
+                && now.duration_since(at) < std::time::Duration::from_millis(350)
+            {
+                return;
+            }
+        }
+        self.last_media_action = Some((action.family(), now));
+        match action {
+            MediaAction::Play => {
+                if self.queue.is_empty()
+                    || self.player.as_ref().map(|p| p.is_paused()).unwrap_or(false)
+                {
+                    self.toggle_play();
+                }
+            }
+            MediaAction::Pause => {
+                if self.player.as_ref().map(|p| !p.is_paused()).unwrap_or(false)
+                    && !self.queue.is_empty()
+                {
+                    self.toggle_play();
+                }
+            }
+            MediaAction::Toggle => self.toggle_play(),
+            MediaAction::Stop => {
+                if let Some(player) = &self.player {
+                    player.pause();
+                }
+                unsafe { set_text(self.play_btn, "Play") }
+                self.status("Stopped.");
+                self.smtc_status(PlaybackState::Stopped);
+            }
+            MediaAction::Next => {
+                let next = self.queue_index + 1;
+                self.play_queue_index(next);
+            }
+            MediaAction::Previous => {
+                let prev = self.queue_index.saturating_sub(1);
+                self.play_queue_index(prev);
+            }
+        }
     }
 
     fn refresh_account(&self) {
@@ -661,6 +726,7 @@ impl App {
         if index >= self.queue.len() {
             self.status("Queue finished.");
             unsafe { set_text(self.play_btn, "Play") }
+            self.smtc_status(PlaybackState::Stopped);
             return;
         }
         self.queue_index = index;
@@ -669,6 +735,10 @@ impl App {
         self.play_gen_shared.store(self.play_gen, Ordering::SeqCst);
         let gen = self.play_gen;
         self.set_now(&song.title, &song.artist, song.thumbnail_url.as_deref());
+        if let Some(smtc) = &self.smtc {
+            smtc.set_metadata(&song.title, &song.artist, song.thumbnail_url.as_deref());
+        }
+        self.smtc_status(PlaybackState::Loading);
         unsafe { set_text(self.play_btn, "Pause") }
         let stem = cache::key_stem(&song.video_id, self.settings.quality);
         if let Ok(mut cur) = self.current_stem.lock() {
@@ -811,32 +881,38 @@ impl App {
     ) {
         let Some(player) = &self.player else {
             self.status("Media Foundation player is not available.");
+            self.smtc_status(PlaybackState::Stopped);
             return;
         };
         if let Err(e) = player.set_source(source) {
             self.status(&format!("Failed to play stream: {e}"));
+            self.smtc_status(PlaybackState::Stopped);
             return;
         }
         self.apply_volume();
         player.play();
         self.source_kind = Some(kind);
         self.status(if from_cache { "Playing (cache)." } else { "Playing." });
+        self.smtc_status(PlaybackState::Playing);
         self.schedule_prefetch();
     }
 
     fn start_playing_bytes(&mut self, bytes: &[u8], stem: &str, from_cache: bool) {
         let Some(player) = &self.player else {
             self.status("Media Foundation player is not available.");
+            self.smtc_status(PlaybackState::Stopped);
             return;
         };
         if let Err(e) = player.set_source_bytes(bytes, &format!("{stem}.m4a")) {
             self.status(&format!("Failed to play stream: {e}"));
+            self.smtc_status(PlaybackState::Stopped);
             return;
         }
         self.apply_volume();
         player.play();
         self.source_kind = Some(crate::route::SourceKind::Local);
         self.status(if from_cache { "Playing (cache)." } else { "Playing." });
+        self.smtc_status(PlaybackState::Playing);
         self.schedule_prefetch();
     }
 
@@ -1012,6 +1088,7 @@ impl App {
             _ => {
                 self.status(&message);
                 unsafe { set_text(self.play_btn, "Play") }
+                self.smtc_status(PlaybackState::Stopped);
             }
         }
     }
@@ -1070,10 +1147,12 @@ impl App {
             player.play();
             unsafe { set_text(self.play_btn, "Pause") }
             self.status("Playing.");
+            self.smtc_status(PlaybackState::Playing);
         } else {
             player.pause();
             unsafe { set_text(self.play_btn, "Play") }
             self.status("Pause.");
+            self.smtc_status(PlaybackState::Paused);
         }
     }
 
@@ -1130,6 +1209,7 @@ impl App {
                 self.source_kind = None;
                 self.status("Media Foundation error while playing the stream.");
                 unsafe { set_text(self.play_btn, "Play") }
+                self.smtc_status(PlaybackState::Stopped);
             }
         }
     }
@@ -1145,6 +1225,14 @@ impl App {
         }
         self.settings = settings;
         save_settings(settings);
+        let dark = theme::resolve(settings.theme);
+        if dark != self.dark {
+            self.dark = dark;
+            theme::set_current(dark);
+            // Sets titlebar/control themes + async invalidate only;
+            // no synchronous paint into this borrowed handler.
+            theme::apply_and_invalidate(self.hwnd);
+        }
         let current = self.current_stem.lock().ok().and_then(|g| g.clone());
         if let Ok(mut ram) = self.ram_cache.lock() {
             ram.set_limit(settings.cache_limit.bytes(), current.as_deref());
@@ -1325,13 +1413,15 @@ impl App {
             ListItem::Playlist(pl) => (pl.display(), pl.thumbnail_url.clone()),
         };
         let selected = dis.itemState.0 & ODS_SELECTED.0 != 0;
+        let palette = theme::palette();
         unsafe {
-            let bg = if selected {
-                GetSysColorBrush(COLOR_HIGHLIGHT)
+            let bg = CreateSolidBrush(if selected {
+                palette.selection_bg
             } else {
-                GetSysColorBrush(COLOR_WINDOW)
-            };
+                palette.surface
+            });
             let _ = FillRect(dis.hDC, &dis.rcItem, bg);
+            let _ = DeleteObject(bg.into());
             // Cover box at left, vertically centered.
             let box_x = dis.rcItem.left + 4;
             let box_y = dis.rcItem.top + (ROW_H - 32) / 2;
@@ -1345,7 +1435,7 @@ impl App {
                     let _ = DeleteDC(mem);
                 }
                 None => {
-                    let gray = CreateSolidBrush(windows::Win32::Foundation::COLORREF(GetSysColor(COLOR_GRAYTEXT)));
+                    let gray = CreateSolidBrush(palette.placeholder);
                     let r = RECT {
                         left: box_x,
                         top: box_y,
@@ -1359,11 +1449,11 @@ impl App {
             let _ = SetBkMode(dis.hDC, TRANSPARENT);
             let _ = SetTextColor(
                 dis.hDC,
-                windows::Win32::Foundation::COLORREF(GetSysColor(if selected {
-                    COLOR_HIGHLIGHTTEXT
+                if selected {
+                    palette.selection_text
                 } else {
-                    COLOR_WINDOWTEXT
-                })),
+                    palette.text
+                },
             );
             let mut text_rect = RECT {
                 left: box_x + 40,
@@ -1538,6 +1628,8 @@ unsafe extern "system" fn wndproc(
 ) -> LRESULT {
     match msg {
         WM_CREATE => {
+            let settings = load_settings();
+            theme::set_current(theme::resolve(settings.theme));
             let search_edit = make_control(
                 hwnd,
                 w!("EDIT"),
@@ -1611,7 +1703,6 @@ unsafe extern "system" fn wndproc(
             let _ = send_msg(volume, TBM_SETRANGE, WPARAM(1), LPARAM((100 << 16) as isize));
             let _ = send_msg(volume, TBM_SETPOS, WPARAM(1), LPARAM(80));
             let _ = SetWindowSubclass(volume, Some(slider_subclass), 3, 100 | (1 << 16));
-            let settings = load_settings();
             let status_label = make_control(hwnd, w!("STATIC"), "Ready.", WINDOW_STYLE::default(), 296, 550, 392, 40, ID_STATUS);
 
             log::log("wm_create: controls created");
@@ -1632,6 +1723,7 @@ unsafe extern "system" fn wndproc(
                     None
                 }
             };
+            let smtc = Smtc::new(hwnd);
             let app = App {
                 hwnd,
                 search_edit,
@@ -1653,6 +1745,7 @@ unsafe extern "system" fn wndproc(
                 play_gen: 0,
                 play_gen_shared: Arc::new(AtomicU64::new(0)),
                 settings,
+                dark: theme::is_dark(),
                 ram_cache: Arc::new(Mutex::new(RamCache::new(settings.cache_limit.bytes()))),
                 cache_epoch: Arc::new(AtomicU64::new(0)),
                 cache_tx: spawn_cache_worker(),
@@ -1672,6 +1765,8 @@ unsafe extern "system" fn wndproc(
                 attempts: crate::route::Attempts::new(),
                 source_kind: None,
                 awaiting_stem: None,
+                smtc,
+                last_media_action: None,
             };
             app.refresh_account();
             // Extract embedded yt-dlp once in the background (or pick
@@ -1681,6 +1776,8 @@ unsafe extern "system" fn wndproc(
                 Ok(path) => log::log(&format!("yt-dlp ready: {}", path.display())),
                 Err(e) => log::log(&format!("yt-dlp extract failed: {e}")),
             });
+            theme::apply_window(hwnd);
+            theme::set_window_icon(hwnd);
             APP.with(|a| *a.borrow_mut() = Some(app));
             let _ = SetTimer(Some(hwnd), TIMER_ID, 500, None);
             log::log("wm_create: done");
@@ -1716,7 +1813,13 @@ unsafe extern "system" fn wndproc(
             let code = ((wparam.0 >> 16) & 0xffff) as u32;
             if id == ID_LOGIN_BTN {
                 // Creates/shows a window: never while APP is borrowed.
-                open_login_dialog(hwnd);
+                let choice = APP.with(|a| {
+                    a.try_borrow()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|app| app.settings.theme))
+                        .unwrap_or_default()
+                });
+                open_login_dialog(hwnd, choice);
                 return LRESULT(0);
             }
             if id == ID_SETTING_BTN {
@@ -1882,6 +1985,7 @@ unsafe extern "system" fn wndproc(
                         if gen == app.play_gen {
                             app.status(&message);
                             set_text(app.play_btn, "Play");
+                            app.smtc_status(PlaybackState::Stopped);
                         }
                     }
                 }
@@ -1926,6 +2030,7 @@ unsafe extern "system" fn wndproc(
                 } else {
                     set_text(app.play_btn, "Play");
                     app.status("Queue finished.");
+                    app.smtc_status(PlaybackState::Stopped);
                 }
             });
             LRESULT(0)
@@ -1995,6 +2100,66 @@ unsafe extern "system" fn wndproc(
             }
             LRESULT(0)
         }
+        WM_SMTC_BUTTON => {
+            // Posted from the WinRT ButtonPressed handler thread.
+            if let Some(action) = MediaAction::from_smtc_button(wparam.0 as i32) {
+                APP.with(|a| {
+                    let Ok(mut guard) = a.try_borrow_mut() else {
+                        let _ = PostMessageW(Some(hwnd), WM_SMTC_BUTTON, wparam, LPARAM(0));
+                        return;
+                    };
+                    if let Some(app) = guard.as_mut() {
+                        app.media_action(action);
+                    }
+                });
+            }
+            LRESULT(0)
+        }
+        WM_APPCOMMAND => {
+            // Keyboard media keys (complement to SMTC; deduped in
+            // media_action if both routes deliver one press).
+            let code = crate::smtc::appcommand_from_lparam(lparam.0);
+            if let Some(action) = MediaAction::from_appcommand(code) {
+                APP.with(|a| {
+                    if let Ok(mut guard) = a.try_borrow_mut() {
+                        if let Some(app) = guard.as_mut() {
+                            app.media_action(action);
+                        }
+                    }
+                });
+                return LRESULT(1);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_ERASEBKGND => theme::erase_background(hwnd, wparam),
+        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORBTN => {
+            theme::ctl_color(wparam, lparam)
+        }
+        WM_SETTINGCHANGE => {
+            // Windows theme may have flipped; re-resolve outside
+            // any borrow via a posted refresh (Device mode only
+            // actually changes anything).
+            let _ = PostMessageW(Some(hwnd), WM_THEME_REFRESH, WPARAM(0), LPARAM(0));
+            LRESULT(0)
+        }
+        WM_THEME_REFRESH => {
+            APP.with(|a| {
+                let Ok(mut guard) = a.try_borrow_mut() else {
+                    let _ = PostMessageW(Some(hwnd), WM_THEME_REFRESH, WPARAM(0), LPARAM(0));
+                    return;
+                };
+                let Some(app) = guard.as_mut() else { return };
+                if app.settings.theme == crate::theme::Theme::Device {
+                    let dark = theme::resolve(crate::theme::Theme::Device);
+                    if dark != app.dark {
+                        app.dark = dark;
+                        theme::set_current(dark);
+                        theme::apply_and_invalidate(app.hwnd);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
         WM_DESTROY => {
             APP.with(|a| {
                 if let Ok(mut guard) = a.try_borrow_mut() {
@@ -2016,6 +2181,7 @@ unsafe extern "system" fn wndproc(
 
 pub fn run() {
     unsafe {
+        theme::init_dark_mode_support();
         let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         log::log(&format!("run: CoInitializeEx hr={:#010x}", hr.0 as u32));
         let icc = INITCOMMONCONTROLSEX {
@@ -2030,9 +2196,7 @@ pub fn run() {
             hInstance: hinstance.into(),
             lpszClassName: class,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hbrBackground: windows::Win32::Graphics::Gdi::HBRUSH(
-                (COLOR_WINDOW.0 + 1) as isize as *mut core::ffi::c_void,
-            ),
+            hIcon: theme::app_icon(32),
             ..Default::default()
         };
         let atom = RegisterClassW(&wc);

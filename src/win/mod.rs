@@ -5,6 +5,8 @@ pub mod log;
 pub mod login;
 pub mod player;
 pub mod settings;
+pub mod smtc;
+pub mod theme;
 pub mod ui;
 
 /// %APPDATA%\lightMusic\, migrating session/config from the old

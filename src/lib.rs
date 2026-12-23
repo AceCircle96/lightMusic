@@ -9,6 +9,8 @@ pub mod prefetch;
 pub mod quality;
 pub mod route;
 pub mod slider;
+pub mod smtc;
+pub mod theme;
 
 #[cfg(windows)]
 pub mod win;

@@ -31,6 +31,79 @@ const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?
 </assembly>
 "#;
 
+const ICON_SIZES: [u32; 7] = [16, 24, 32, 48, 64, 128, 256];
+
+/// Minimal base64 decoder (whitespace ignored); None on bad input.
+fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    fn val(c: u8) -> Option<u32> {
+        match c {
+            b'A'..=b'Z' => Some((c - b'A') as u32),
+            b'a'..=b'z' => Some((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((c - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let mut out = Vec::new();
+    let mut acc: u32 = 0;
+    let mut nbits = 0;
+    for &c in text.as_bytes() {
+        if c == b'=' {
+            break;
+        }
+        if c.is_ascii_whitespace() {
+            continue;
+        }
+        acc = (acc << 6) | val(c)?;
+        nbits += 6;
+        if nbits >= 8 {
+            nbits -= 8;
+            out.push((acc >> nbits) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// Assemble a .ico from the base64 PNG assets; None if any asset
+/// is missing/corrupt (build then continues without an icon).
+fn build_ico() -> Option<Vec<u8>> {
+    let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").ok()?);
+    let mut pngs: Vec<(u32, Vec<u8>)> = Vec::new();
+    for size in ICON_SIZES {
+        let path = manifest_dir.join(format!("assets/icon-{size}.png.b64"));
+        println!("cargo:rerun-if-changed={}", path.display());
+        let text = std::fs::read_to_string(&path).ok()?;
+        let png = base64_decode(&text)?;
+        // PNG magic check so a corrupt asset fails here, not in rc.
+        if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return None;
+        }
+        pngs.push((size, png));
+    }
+    let mut ico = Vec::new();
+    ico.extend_from_slice(&0u16.to_le_bytes()); // reserved
+    ico.extend_from_slice(&1u16.to_le_bytes()); // type: icon
+    ico.extend_from_slice(&(pngs.len() as u16).to_le_bytes());
+    let mut offset = 6 + pngs.len() * 16;
+    for (size, png) in &pngs {
+        let dim = if *size >= 256 { 0 } else { *size as u8 };
+        ico.push(dim); // width (0 = 256)
+        ico.push(dim); // height
+        ico.push(0); // palette colors
+        ico.push(0); // reserved
+        ico.extend_from_slice(&1u16.to_le_bytes()); // planes
+        ico.extend_from_slice(&32u16.to_le_bytes()); // bits per pixel
+        ico.extend_from_slice(&(png.len() as u32).to_le_bytes());
+        ico.extend_from_slice(&(offset as u32).to_le_bytes());
+        offset += png.len();
+    }
+    for (_, png) in &pngs {
+        ico.extend_from_slice(png);
+    }
+    Some(ico)
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
@@ -40,7 +113,17 @@ fn main() {
     let manifest = out.join("app.manifest");
     let rc = out.join("app.rc");
     std::fs::write(&manifest, MANIFEST).unwrap();
-    std::fs::write(&rc, "1 24 \"app.manifest\"\n").unwrap();
+    let mut rc_text = String::from("1 24 \"app.manifest\"\n");
+    match build_ico() {
+        Some(ico) => {
+            std::fs::write(out.join("app.ico"), ico).unwrap();
+            rc_text.push_str("1 ICON \"app.ico\"\n");
+        }
+        None => {
+            println!("cargo:warning=icon assets missing/corrupt, icon tidak tertanam");
+        }
+    }
+    std::fs::write(&rc, rc_text).unwrap();
 
     let target = std::env::var("TARGET").unwrap_or_default();
     if target.contains("msvc") {

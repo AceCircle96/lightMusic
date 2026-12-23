@@ -11,6 +11,7 @@
 //!   currently playing is never evicted.
 
 use crate::quality::Quality;
+use crate::theme::Theme;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -114,15 +115,17 @@ pub struct Settings {
     pub quality: Quality,
     pub cache_mode: CacheMode,
     pub cache_limit: CacheLimit,
+    pub theme: Theme,
 }
 
 impl Settings {
     pub fn to_config(&self) -> String {
         format!(
-            "quality={}\ncache_mode={}\ncache_limit_mb={}\n",
+            "quality={}\ncache_mode={}\ncache_limit_mb={}\ntheme={}\n",
             self.quality.as_str(),
             self.cache_mode.as_str(),
-            self.cache_limit.mb()
+            self.cache_limit.mb(),
+            self.theme.as_str()
         )
     }
 
@@ -141,6 +144,10 @@ impl Settings {
             } else if let Some(v) = line.strip_prefix("cache_limit_mb=") {
                 if let Some(l) = v.trim().parse::<u64>().ok().and_then(CacheLimit::from_mb) {
                     s.cache_limit = l;
+                }
+            } else if let Some(v) = line.strip_prefix("theme=") {
+                if let Some(t) = Theme::from_str(v) {
+                    s.theme = t;
                 }
             }
         }
@@ -516,6 +523,7 @@ mod tests {
                     quality: Quality::Medium,
                     cache_mode: mode,
                     cache_limit: limit,
+                    theme: Theme::Dark,
                 };
                 assert_eq!(Settings::from_config(&s.to_config()), s);
             }
@@ -525,10 +533,19 @@ mod tests {
         assert_eq!(s.quality, Quality::Low);
         assert_eq!(s.cache_mode, CacheMode::Storage);
         assert_eq!(s.cache_limit, CacheLimit::Gb1);
+        assert_eq!(s.theme, Theme::Device);
         assert_eq!(Settings::from_config(""), Settings::default());
         assert_eq!(
             Settings::from_config("cache_mode=ram\ncache_limit_mb=500\n").cache_limit,
             CacheLimit::Mb500
+        );
+        assert_eq!(
+            Settings::from_config("theme=dark\n").theme,
+            Theme::Dark
+        );
+        assert_eq!(
+            Settings::from_config("theme=aneh\n").theme,
+            Theme::Device
         );
     }
 

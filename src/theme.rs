@@ -1,21 +1,18 @@
-//! Simple Light/Dark theme choice, persisted as plain text
+//! Theme setting (Light / Dark / Device), persisted as plain text
 //! `theme=<name>` in %APPDATA%\lightMusic\config.txt.
 //!
-//! This module is platform-independent so the choice, config
-//! round-trip, and palette can be unit-tested on any host. The
-//! Win32 application of these colors lives in `win::theme`.
-
-/// Pack an RGB triple the way Win32 `COLORREF` expects it
-/// (`0x00BBGGRR`), without depending on the windows crate here.
-pub const fn rgb(r: u8, g: u8, b: u8) -> u32 {
-    (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
-}
+//! Device follows the Windows app theme
+//! (HKCU\...\Themes\Personalize\AppsUseLightTheme; missing = Light).
+//! The registry read itself lives in win::theme; the resolution here
+//! is pure so it can be unit-tested on any host.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Theme {
-    #[default]
     Light,
     Dark,
+    /// Follow the Windows setting; the initial default.
+    #[default]
+    Device,
 }
 
 impl Theme {
@@ -23,6 +20,7 @@ impl Theme {
         match self {
             Theme::Light => "light",
             Theme::Dark => "dark",
+            Theme::Device => "device",
         }
     }
 
@@ -30,6 +28,7 @@ impl Theme {
         match s.trim().to_ascii_lowercase().as_str() {
             "light" => Some(Theme::Light),
             "dark" => Some(Theme::Dark),
+            "device" => Some(Theme::Device),
             _ => None,
         }
     }
@@ -38,66 +37,28 @@ impl Theme {
         match self {
             Theme::Light => 0,
             Theme::Dark => 1,
+            Theme::Device => 2,
         }
     }
 
     pub fn from_index(i: usize) -> Theme {
-        if i == 1 {
-            Theme::Dark
-        } else {
-            Theme::Light
+        match i {
+            0 => Theme::Light,
+            1 => Theme::Dark,
+            _ => Theme::Device,
         }
     }
 
-    pub fn is_dark(&self) -> bool {
-        matches!(self, Theme::Dark)
-    }
-
-    pub fn palette(&self) -> Palette {
+    /// Resolve to "paint dark?" given the raw AppsUseLightTheme
+    /// registry value (1 = light apps, 0 = dark apps, None = the
+    /// value is absent, which Windows treats as Light).
+    pub fn is_dark(&self, apps_use_light_theme: Option<u32>) -> bool {
         match self {
-            // Light keeps the stock Windows look; these values are
-            // only fallbacks where a fixed color is needed.
-            Theme::Light => Palette {
-                background: rgb(255, 255, 255),
-                surface: rgb(255, 255, 255),
-                text: rgb(0, 0, 0),
-                muted: rgb(109, 109, 109),
-                placeholder: rgb(160, 160, 160),
-                selection: rgb(0, 120, 215),
-                selection_text: rgb(255, 255, 255),
-                button: rgb(240, 240, 240),
-                button_pressed: rgb(229, 229, 229),
-                border: rgb(173, 173, 173),
-            },
-            Theme::Dark => Palette {
-                background: rgb(18, 18, 18),
-                surface: rgb(30, 30, 30),
-                text: rgb(237, 237, 237),
-                muted: rgb(160, 160, 160),
-                placeholder: rgb(64, 64, 64),
-                selection: rgb(38, 79, 120),
-                selection_text: rgb(255, 255, 255),
-                button: rgb(45, 45, 45),
-                button_pressed: rgb(58, 58, 58),
-                border: rgb(85, 85, 85),
-            },
+            Theme::Light => false,
+            Theme::Dark => true,
+            Theme::Device => apps_use_light_theme == Some(0),
         }
     }
-}
-
-/// Fixed colors for one theme, as Win32 `COLORREF` values.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Palette {
-    pub background: u32,
-    pub surface: u32,
-    pub text: u32,
-    pub muted: u32,
-    pub placeholder: u32,
-    pub selection: u32,
-    pub selection_text: u32,
-    pub button: u32,
-    pub button_pressed: u32,
-    pub border: u32,
 }
 
 #[cfg(test)]
@@ -105,32 +66,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn config_names_roundtrip_and_default() {
-        for theme in [Theme::Light, Theme::Dark] {
-            assert_eq!(Theme::from_str(theme.as_str()), Some(theme));
-            assert_eq!(Theme::from_index(theme.index()), theme);
+    fn config_names_and_indexes_roundtrip() {
+        for t in [Theme::Light, Theme::Dark, Theme::Device] {
+            assert_eq!(Theme::from_str(t.as_str()), Some(t));
+            assert_eq!(Theme::from_index(t.index()), t);
         }
-        assert_eq!(Theme::default(), Theme::Light);
-        assert_eq!(Theme::from_str(" DARK "), Some(Theme::Dark));
-        assert_eq!(Theme::from_str("system"), None);
-        assert_eq!(Theme::from_index(99), Theme::Light);
+        assert_eq!(Theme::from_str(" Dark "), Some(Theme::Dark));
+        assert_eq!(Theme::from_str("aneh"), None);
+        assert_eq!(Theme::default(), Theme::Device);
     }
 
     #[test]
-    fn dark_palette_is_actually_dark() {
-        let p = Theme::Dark.palette();
-        // COLORREF packs blue in the high byte; check the red
-        // channel (low byte) as a simple darkness proxy.
-        assert!(p.background & 0xff < 32);
-        assert!(p.surface & 0xff < 48);
-        assert!(p.text & 0xff > 200);
-        assert_ne!(p.background, p.surface);
-    }
-
-    #[test]
-    fn rgb_packs_like_colorref() {
-        assert_eq!(rgb(255, 0, 0), 0x0000_00ff);
-        assert_eq!(rgb(0, 255, 0), 0x0000_ff00);
-        assert_eq!(rgb(0, 0, 255), 0x00ff_0000);
+    fn device_resolution_from_registry_value() {
+        // AppsUseLightTheme: 1 = light, 0 = dark, absent = light.
+        assert!(!Theme::Device.is_dark(Some(1)));
+        assert!(Theme::Device.is_dark(Some(0)));
+        assert!(!Theme::Device.is_dark(None));
+        // Explicit choices ignore the registry entirely.
+        assert!(!Theme::Light.is_dark(Some(0)));
+        assert!(Theme::Dark.is_dark(Some(1)));
+        assert!(Theme::Dark.is_dark(None));
     }
 }

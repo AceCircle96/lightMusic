@@ -3,6 +3,8 @@
 //! Wire-compatible with SimpMusic Android's LoginSyncClient.
 
 use crate::loginsync;
+use crate::theme::Theme;
+use super::theme;
 use std::cell::RefCell;
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -12,7 +14,8 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect, InvalidateRect,
-    COLOR_WINDOW, DT_LEFT, DT_TOP, DT_WORDBREAK, PAINTSTRUCT,
+    SetBkMode, SetTextColor, DT_LEFT, DT_TOP, DT_WORDBREAK, PAINTSTRUCT,
+    TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -26,6 +29,7 @@ struct QrState {
     uri: Option<String>,
     status: String,
     stop: Arc<AtomicBool>,
+    theme_choice: Theme,
 }
 
 thread_local! {
@@ -36,7 +40,7 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-pub fn open_login_dialog(parent: HWND) {
+pub fn open_login_dialog(parent: HWND, theme_choice: Theme) {
     unsafe {
         let hinstance = GetModuleHandleW(None).unwrap_or_default();
         let class = w!("lightMusicQr");
@@ -45,9 +49,7 @@ pub fn open_login_dialog(parent: HWND) {
             hInstance: hinstance.into(),
             lpszClassName: class,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hbrBackground: windows::Win32::Graphics::Gdi::HBRUSH(
-                (COLOR_WINDOW.0 + 1) as isize as *mut core::ffi::c_void,
-            ),
+            hIcon: theme::app_icon(32),
             ..Default::default()
         };
         RegisterClassW(&wc);
@@ -73,8 +75,11 @@ pub fn open_login_dialog(parent: HWND) {
                     uri: None,
                     status: "Preparing QR...".into(),
                     stop: stop.clone(),
+                    theme_choice,
                 })
             });
+            theme::apply_window(hwnd);
+            theme::set_window_icon(hwnd);
             let _ = ShowWindow(hwnd, SW_SHOW);
             spawn_server(hwnd, parent.0 as isize, stop);
         }
@@ -319,6 +324,11 @@ unsafe extern "system" fn qr_wndproc(
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
+            let mut client = RECT::default();
+            let _ = GetClientRect(hwnd, &mut client);
+            let _ = FillRect(hdc, &client, theme::bg_brush());
+            let _ = SetBkMode(hdc, TRANSPARENT);
+            let _ = SetTextColor(hdc, theme::palette().text);
             QR.with(|q| {
                 if let Some(state) = q.borrow().as_ref() {
                     // Status text at the top, wrapped manually by DrawText.
@@ -374,6 +384,19 @@ unsafe extern "system" fn qr_wndproc(
                 }
             });
             let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => theme::erase_background(hwnd, wparam),
+        WM_SETTINGCHANGE => {
+            let choice = QR.with(|q| {
+                q.try_borrow()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|state| state.theme_choice))
+            });
+            if choice == Some(Theme::Device) {
+                theme::set_current(theme::resolve(Theme::Device));
+                theme::apply_and_invalidate(hwnd);
+            }
             LRESULT(0)
         }
         WM_DESTROY => {

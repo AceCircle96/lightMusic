@@ -1,5 +1,6 @@
 //! Plain modal Settings dialog: Quality, Cache (Storage/RAM),
-//! Cache limit, Clear cache, Close. All settings live here, not
+//! Cache limit, Theme (Light/Dark/Device), Clear cache, Close.
+//! All settings live here, not
 //! on the main window (Ariq's request).
 //!
 //! Reentrancy care (the RefCell crash lesson): the dialog keeps its
@@ -12,10 +13,12 @@
 
 use crate::cache::{CacheLimit, CacheMode, Settings};
 use crate::quality::Quality;
+use crate::theme::Theme;
+use super::theme;
 use std::cell::RefCell;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Gdi::{GetStockObject, DEFAULT_GUI_FONT, HFONT, COLOR_WINDOW};
+use windows::Win32::Graphics::Gdi::{GetStockObject, DEFAULT_GUI_FONT, HFONT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -30,6 +33,7 @@ const ID_CACHE_LIMIT: i32 = 203;
 const ID_CLEAR: i32 = 204;
 const ID_CLOSE: i32 = 205;
 const ID_RESULT: i32 = 206;
+const ID_THEME: i32 = 207;
 const CBS_DROPDOWNLIST: u32 = 0x0003;
 const CB_ADDSTRING: u32 = 0x0143;
 const CB_SETCURSEL: u32 = 0x014E;
@@ -148,7 +152,9 @@ unsafe extern "system" fn dlg_wndproc(
                         }
                     });
                 }
-                ID_QUALITY | ID_CACHE_MODE | ID_CACHE_LIMIT if code == CBN_SELCHANGE => {
+                ID_QUALITY | ID_CACHE_MODE | ID_CACHE_LIMIT | ID_THEME
+                    if code == CBN_SELCHANGE =>
+                {
                     let sel = send_msg(
                         GetDlgItem(Some(hwnd), id).unwrap_or_default(),
                         CB_GETCURSEL,
@@ -157,6 +163,10 @@ unsafe extern "system" fn dlg_wndproc(
                     )
                     .0;
                     if sel >= 0 {
+                        // Mutate in a short borrow; apply/post after
+                        // it is released (theme apply invalidates,
+                        // which must never paint into a held borrow).
+                        let mut changed: Option<(HWND, Settings)> = None;
                         DLG.with(|d| {
                             if let Ok(mut guard) = d.try_borrow_mut() {
                                 if let Some(state) = guard.as_mut() {
@@ -169,16 +179,29 @@ unsafe extern "system" fn dlg_wndproc(
                                             state.settings.cache_mode =
                                                 CacheMode::from_index(sel as usize)
                                         }
+                                        ID_THEME => {
+                                            state.settings.theme =
+                                                Theme::from_index(sel as usize)
+                                        }
                                         _ => {
                                             state.settings.cache_limit =
                                                 CacheLimit::from_index(sel as usize)
                                         }
                                     }
-                                    // Applied + persisted by the main window.
-                                    post_settings(state.parent, state.settings);
+                                    changed = Some((state.parent, state.settings));
                                 }
                             }
                         });
+                        if let Some((parent, settings)) = changed {
+                            if id == ID_THEME {
+                                // This dialog repaints itself right
+                                // away; the main window applies +
+                                // persists on WM_SETTINGS_CHANGED.
+                                theme::set_current(theme::resolve(settings.theme));
+                                theme::apply_and_invalidate(hwnd);
+                            }
+                            post_settings(parent, settings);
+                        }
                     }
                 }
                 _ => {}
@@ -195,6 +218,23 @@ unsafe extern "system" fn dlg_wndproc(
                     }
                 }
             });
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => theme::erase_background(hwnd, wparam),
+        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORBTN => {
+            theme::ctl_color(wparam, lparam)
+        }
+        WM_SETTINGCHANGE => {
+            // Windows theme flipped: follow it in Device mode.
+            let choice = DLG.with(|d| {
+                d.try_borrow()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|state| state.settings.theme))
+            });
+            if choice == Some(Theme::Device) {
+                theme::set_current(theme::resolve(Theme::Device));
+                theme::apply_and_invalidate(hwnd);
+            }
             LRESULT(0)
         }
         WM_CLOSE => {
@@ -216,9 +256,7 @@ pub fn open_settings_dialog(parent: HWND, settings: Settings) {
             hInstance: hinstance.into(),
             lpszClassName: class,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hbrBackground: windows::Win32::Graphics::Gdi::HBRUSH(
-                (COLOR_WINDOW.0 + 1) as isize as *mut core::ffi::c_void,
-            ),
+            hIcon: theme::app_icon(32),
             ..Default::default()
         };
         RegisterClassW(&wc);
@@ -231,7 +269,7 @@ pub fn open_settings_dialog(parent: HWND, settings: Settings) {
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             360,
-            300,
+            340,
             Some(parent),
             None,
             Some(hinstance.into()),
@@ -259,29 +297,40 @@ pub fn open_settings_dialog(parent: HWND, settings: Settings) {
             &["500 MB", "1 GB", "2 GB", "5 GB"],
             settings.cache_limit.index(),
         );
+        make_control(hwnd, w!("STATIC"), "Theme:", WINDOW_STYLE::default(), 16, 128, 110, 20, 213);
+        combo(
+            hwnd,
+            136,
+            124,
+            ID_THEME,
+            &["Light", "Dark", "Device"],
+            settings.theme.index(),
+        );
         make_control(
             hwnd,
             w!("BUTTON"),
             "Clear cache",
             WINDOW_STYLE(BS_PUSHBUTTON as u32),
             16,
-            132,
+            168,
             150,
             28,
             ID_CLEAR,
         );
-        let result_label = make_control(hwnd, w!("STATIC"), "", WINDOW_STYLE::default(), 16, 168, 320, 40, ID_RESULT);
+        let result_label = make_control(hwnd, w!("STATIC"), "", WINDOW_STYLE::default(), 16, 204, 320, 40, ID_RESULT);
         make_control(
             hwnd,
             w!("BUTTON"),
             "Close",
             WINDOW_STYLE(BS_PUSHBUTTON as u32),
             236,
-            216,
+            252,
             100,
             28,
             ID_CLOSE,
         );
+        theme::apply_window(hwnd);
+        theme::set_window_icon(hwnd);
 
         DLG.with(|d| {
             *d.borrow_mut() = Some(DialogState {
