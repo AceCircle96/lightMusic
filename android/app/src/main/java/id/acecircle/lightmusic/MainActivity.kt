@@ -448,6 +448,13 @@ class MainActivity : Activity(), PlayerController.Listener {
         val currentSession = session
         Thread {
             try {
+                if (currentSession != null && currentSession.cookie.isEmpty() &&
+                    currentSession.refreshToken.isNotEmpty()
+                ) {
+                    val found = DataApi.myPlaylists(currentSession)
+                    handler.post { showItems(found, "My Playlists") }
+                    return@Thread
+                }
                 val found = Net.browse("FEmusic_liked_playlists", null, currentSession)
                     .filterIsInstance<ListItem.PlaylistItem>()
                     .toMutableList()
@@ -485,6 +492,21 @@ class MainActivity : Activity(), PlayerController.Listener {
         val currentSession = session
         Thread {
             try {
+                if (currentSession != null &&
+                    (entry.browseId == "YTLIKED" || entry.browseId.startsWith("YTPL:"))
+                ) {
+                    val songs = if (entry.browseId == "YTLIKED") {
+                        DataApi.likedSongs(currentSession)
+                    } else {
+                        DataApi.playlistSongs(
+                            currentSession, entry.browseId.removePrefix("YTPL:")
+                        )
+                    }
+                    handler.post {
+                        showItems(songs.map { ListItem.SongItem(it) }, entry.title)
+                    }
+                    return@Thread
+                }
                 val params = if (entry.browseId.startsWith("VL")) "wAEB" else null
                 val found = Net.browse(entry.browseId, params, currentSession)
                 handler.post { showItems(found, entry.title) }
