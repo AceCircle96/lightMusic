@@ -1,0 +1,50 @@
+name: Build lightMusic (Windows)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (stable, MSVC)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Download embedded yt-dlp (pinned, hash-verified)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force assets | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp.exe" -OutFile assets/yt-dlp.exe
+          $hash = (Get-FileHash assets/yt-dlp.exe -Algorithm SHA256).Hash.ToLower()
+          $expected = "4ecf269cf8d492df9a1e5c8b52658a2b531bb18cb7739045229707fa3d8c76b6"
+          if ($hash -ne $expected) {
+            Write-Error "yt-dlp.exe SHA256 mismatch: got $hash, expected $expected"
+            exit 1
+          }
+          Write-Host "yt-dlp.exe SHA256 OK: $hash"
+
+      - name: Unit tests (logic)
+        run: cargo test
+
+      - name: Build release exe
+        run: cargo build --release
+
+      - name: Stage artifact
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/lightMusic.exe dist/lightMusic.exe
+          Copy-Item README.md dist/README.md
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lightMusic-windows-x64
+          path: dist/
