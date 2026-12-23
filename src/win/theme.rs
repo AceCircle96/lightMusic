@@ -20,17 +20,17 @@ use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWINDOWATTRIBUTE,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateSolidBrush, DeleteObject, DrawFocusRect, DrawTextW, FillRect, GetClientRect,
-    GetSysColorBrush, SetBkColor, SetBkMode, SetTextColor, COLOR_WINDOW, DT_CENTER, DT_SINGLELINE,
-    DT_VCENTER, HBRUSH, HDC, TRANSPARENT,
+    CreateSolidBrush, DeleteObject, DrawFocusRect, DrawTextW, FillRect, GetSysColorBrush,
+    InvalidateRect, RedrawWindow, SetBkColor, SetBkMode, SetTextColor, COLOR_WINDOW, DT_CENTER,
+    DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, TRANSPARENT,
 };
 use windows::Win32::UI::Controls::{
     SetWindowTheme, DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, GetClassNameW, GetWindowTextLengthW, GetWindowTextW, InvalidateRect,
-    RedrawWindow, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, WM_CTLCOLORBTN, WM_CTLCOLORDLG,
-    WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSCROLLBAR, WM_CTLCOLORSTATIC,
+    EnumChildWindows, GetClassNameW, GetClientRect, GetWindowTextLengthW, GetWindowTextW,
+    WM_CTLCOLORBTN, WM_CTLCOLORDLG, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSCROLLBAR,
+    WM_CTLCOLORSTATIC,
 };
 
 thread_local! {
