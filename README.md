@@ -28,7 +28,9 @@ live on real hardware along the way.
 4. **My Playlists** shows Liked Songs, Mixed for You, and your
    account playlists. Double-click to open, double-click a song to
    play.
-5. **Logout** removes the cookie from this laptop.
+5. **Lyrics** shows the plain lyrics of the playing (or selected)
+   song, from YouTube Music's Lyrics tab.
+6. **Logout** removes the cookie from this laptop.
 
 ## Settings
 

@@ -56,6 +56,67 @@ pub fn browse_body(
     b
 }
 
+pub fn next_body(video_id: &str, visitor_data: Option<&str>) -> Value {
+    json!({ "context": context(visitor_data), "videoId": video_id })
+}
+
+/// Lyrics tab browseId (MPLY...) from a `next` response: the watch
+/// page tabs are Up next / Lyrics / Comments / Related (localized,
+/// e.g. "Lirik" in Indonesian), and only the lyrics tab's browseId
+/// starts with MPLY.
+pub fn find_lyrics_browse_id(root: &Value) -> Option<String> {
+    fn walk(v: &Value) -> Option<String> {
+        match v {
+            Value::Object(map) => {
+                if let Some(tab) = map.get("tabRenderer") {
+                    if let Some(bid) = tab
+                        .pointer("/endpoint/browseEndpoint/browseId")
+                        .and_then(|b| b.as_str())
+                    {
+                        if bid.starts_with("MPLY") {
+                            return Some(bid.to_string());
+                        }
+                    }
+                }
+                map.values().find_map(walk)
+            }
+            Value::Array(arr) => arr.iter().find_map(walk),
+            _ => None,
+        }
+    }
+    walk(root)
+}
+
+/// Plain lyrics text (+ source footer, e.g. "Sumber: Musixmatch")
+/// from a lyrics browse response.
+pub fn parse_lyrics(root: &Value) -> Option<(String, Option<String>)> {
+    fn walk(v: &Value) -> Option<(String, Option<String>)> {
+        match v {
+            Value::Object(map) => {
+                for key in ["musicDescriptionShelfRenderer", "musicLyricsShelfRenderer"] {
+                    if let Some(shelf) = map.get(key) {
+                        let text = shelf
+                            .get("description")
+                            .map(|d| runs_text(d))
+                            .unwrap_or_default();
+                        if !text.trim().is_empty() {
+                            let footer = shelf
+                                .get("footer")
+                                .map(|f| runs_text(f))
+                                .filter(|f| !f.trim().is_empty());
+                            return Some((text, footer));
+                        }
+                    }
+                }
+                map.values().find_map(walk)
+            }
+            Value::Array(arr) => arr.iter().find_map(walk),
+            _ => None,
+        }
+    }
+    walk(root)
+}
+
 /// responseContext.visitorData from any InnerTube response, to reuse
 /// in later contexts like SimpMusic does.
 pub fn extract_visitor_data(v: &Value) -> Option<String> {
@@ -640,6 +701,24 @@ mod tests {
             songs[0].thumbnail_url.as_deref(),
             Some("https://lh3.googleusercontent.com/abc=w226-h226-l90-rj")
         );
+    }
+
+    #[test]
+    fn lyrics_tab_and_text_parse() {
+        let next: Value = serde_json::json!({"tabs":[
+          {"tabRenderer":{"title":"Berikutnya"}},
+          {"tabRenderer":{"title":"Lirik","endpoint":{"browseEndpoint":{"browseId":"MPLYabc"}}}},
+          {"tabRenderer":{"title":"Terkait","endpoint":{"browseEndpoint":{"browseId":"MPTRabc"}}}}
+        ]});
+        assert_eq!(find_lyrics_browse_id(&next).as_deref(), Some("MPLYabc"));
+        let page: Value = serde_json::json!({"contents":[{"musicDescriptionShelfRenderer":{
+          "description":{"runs":[{"text":"Baris satu\nBaris dua"}]},
+          "footer":{"runs":[{"text":"Sumber: Musixmatch"}]}
+        }}]});
+        let (text, footer) = parse_lyrics(&page).unwrap();
+        assert_eq!(text, "Baris satu\nBaris dua");
+        assert_eq!(footer.as_deref(), Some("Sumber: Musixmatch"));
+        assert!(parse_lyrics(&serde_json::json!({"x":1})).is_none());
     }
 
     #[test]

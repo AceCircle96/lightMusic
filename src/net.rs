@@ -125,6 +125,26 @@ pub fn search(query: &str, session: Option<&Session>) -> Result<Vec<crate::model
     Ok(innertube::parse_songs(&v))
 }
 
+/// Plain lyrics for a song via the watch page's Lyrics tab
+/// (`next` -> MPLY browseId -> `browse`). Ok(None) when YouTube
+/// Music has no lyrics for this song.
+pub fn lyrics(
+    video_id: &str,
+    session: Option<&Session>,
+) -> Result<Option<(String, Option<String>)>, String> {
+    let (_status, v) = post_innertube(
+        "next",
+        &innertube::next_body(video_id, visitor_data().as_deref()),
+        session,
+    )?;
+    let Some(browse_id) = innertube::find_lyrics_browse_id(&v) else {
+        return Ok(None);
+    };
+    let body = innertube::browse_body(&browse_id, None, None, visitor_data().as_deref());
+    let (_status, page) = post_innertube("browse", &body, session)?;
+    Ok(innertube::parse_lyrics(&page))
+}
+
 /// Browse a page and follow continuations (bounded), returning all items.
 pub fn browse(
     browse_id: &str,
