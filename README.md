@@ -31,6 +31,9 @@ Target: under 150 MB RAM on a Celeron N4500 / 8 GB / Windows 10 laptop
 
 Everything lives behind the **Settings** button:
 
+- **Theme** (Light / Dark): simple manual toggle for the main
+  window, Settings, and QR Login dialog (the QR code itself stays
+  black on white so it scans reliably). Applies immediately.
 - **Quality** (Low / Medium / High): stream quality, applies to the
   next song loaded.
 - **Cache** (Storage / RAM): where played songs are cached,
@@ -102,7 +105,7 @@ release profile uses thin LTO + strip. The GitHub Actions workflow in
 dependency caching and uploads it as an artifact.
 
 Logic unit tests (InnerTube parsing, Login Sync seal/open, SAPISIDHASH,
-payload, cache, settings): `cargo test` on any host.
+payload, cache, settings, theme): `cargo test` on any host.
 
 ## License
 
