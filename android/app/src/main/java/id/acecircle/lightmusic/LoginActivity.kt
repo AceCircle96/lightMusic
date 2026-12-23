@@ -1,106 +1,118 @@
 package id.acecircle.lightmusic
 
+import android.annotation.SuppressLint
 import android.app.Activity
-import android.content.Intent
-import android.graphics.Typeface
-import android.net.Uri
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
-import android.view.Gravity
-import android.widget.Button
+import android.view.ViewGroup
+import android.webkit.CookieManager
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.TextView
 
 /**
- * Device-code Google login: shows a short code, the user enters
- * it at google.com/device in their browser (already signed in
- * there), and we poll until YouTube approves. Google blocks
- * sign-in inside embedded WebViews, so this is the reliable
- * same-phone login. QR Login Sync remains for a second phone.
+ * Google sign-in in a WebView, the way SimpMusic does it on the
+ * phone: strip the "; wv" / "Version/..." markers from the
+ * WebView user agent (Google treats those as an untrusted
+ * browser and blocks sign-in), enable third-party cookies, and
+ * accept the login as soon as YouTube auth cookies exist.
+ * The cookie session is what InnerTube WEB_REMIX accepts;
+ * device-code OAuth tokens are rejected there (HTTP 400) and
+ * the Data API is not enabled for the TV client (HTTP 403).
  */
 class LoginActivity : Activity() {
-    private val handler = Handler(Looper.getMainLooper())
-    @Volatile private var polling = false
+    private lateinit var statusLabel: TextView
+    private var done = false
 
+    @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(48, 48, 48, 48)
         }
-        val instructions = TextView(this).apply {
-            text = "1. Tap \"Open google.com/device\" (or open it in any browser).\n" +
-                "2. Sign in with your Google account if asked.\n" +
-                "3. Enter this code:"
-            textSize = 16f
-        }
-        val codeLabel = TextView(this).apply {
-            text = "..."
-            textSize = 40f
-            setTypeface(typeface, Typeface.BOLD)
-            gravity = Gravity.CENTER
-            setPadding(0, 32, 0, 32)
-            setTextIsSelectable(true)
-        }
-        val statusLabel = TextView(this).apply {
-            text = "Getting a login code..."
+        statusLabel = TextView(this).apply {
+            text = "Sign in with your Google account..."
             textSize = 15f
-            gravity = Gravity.CENTER
+            setPadding(32, 24, 32, 24)
         }
-        val openButton = Button(this).apply {
-            text = "Open google.com/device"
-            isAllCaps = false
-            isEnabled = false
-        }
-        layout.addView(instructions)
-        layout.addView(codeLabel)
-        layout.addView(openButton)
+        val progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal)
         layout.addView(statusLabel)
-        setContentView(layout)
+        layout.addView(progress)
 
-        Thread {
-            try {
-                val device = OAuth.requestDeviceCode()
-                handler.post {
-                    codeLabel.text = device.userCode
-                    statusLabel.text = "Waiting for you to enter the code..."
-                    openButton.isEnabled = true
-                    openButton.setOnClickListener {
-                        startActivity(
-                            Intent(Intent.ACTION_VIEW, Uri.parse(device.verificationUrl))
-                        )
-                    }
+        val cookieManager = CookieManager.getInstance()
+        cookieManager.setAcceptCookie(true)
+
+        val webView = WebView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+            )
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.userAgentString = settings.userAgentString
+                .replace("; wv", "")
+                .replace(Regex("Version/\\d+\\.\\d+ "), "")
+            cookieManager.setAcceptThirdPartyCookies(this, true)
+            webChromeClient = object : WebChromeClient() {
+                override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                    progress.progress = newProgress
+                    progress.visibility =
+                        if (newProgress >= 100) android.view.View.GONE
+                        else android.view.View.VISIBLE
                 }
-                polling = true
-                val deadline = System.currentTimeMillis() + device.expiresInSecs * 1000L
-                while (polling && System.currentTimeMillis() < deadline) {
-                    Thread.sleep(device.intervalSecs * 1000L)
-                    val session = OAuth.pollToken(device.deviceCode)
-                    if (session != null) {
-                        SessionStore.save(this, session)
-                        handler.post {
-                            statusLabel.text = "Logged in. Returning..."
-                            setResult(RESULT_OK)
-                            finish()
-                        }
-                        return@Thread
-                    }
-                }
-                if (polling) {
-                    handler.post {
-                        statusLabel.text = "Code expired. Go back and tap Login again."
-                    }
-                }
-            } catch (e: Exception) {
-                handler.post { statusLabel.text = "Login failed: ${e.message}" }
             }
-        }.apply { isDaemon = true }.start()
+            webViewClient = object : WebViewClient() {
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    checkCookie(cookieManager)
+                }
+
+                override fun doUpdateVisitedHistory(
+                    view: WebView?,
+                    url: String?,
+                    isReload: Boolean,
+                ) {
+                    checkCookie(cookieManager)
+                }
+
+                override fun shouldOverrideUrlLoading(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                ): Boolean {
+                    // Keep Google/YouTube navigation inside the WebView.
+                    val host = request?.url?.host ?: return false
+                    return !(host.endsWith("google.com") ||
+                        host.endsWith("youtube.com") ||
+                        host.endsWith("googleusercontent.com"))
+                }
+            }
+        }
+        layout.addView(webView)
+        setContentView(layout)
+        webView.loadUrl("https://music.youtube.com")
     }
 
-    override fun onDestroy() {
-        polling = false
-        super.onDestroy()
+    private fun checkCookie(cookieManager: CookieManager) {
+        if (done) return
+        val cookie = cookieManager.getCookie("https://music.youtube.com") ?: return
+        val hasAuth = cookie.split(';').any {
+            val name = it.trim().substringBefore('=')
+            name == "SAPISID" || name == "__Secure-3PAPISID" || name == "LOGIN_INFO"
+        }
+        if (!hasAuth) return
+        done = true
+        val session = Session(
+            cookie = cookie,
+            pageId = null,
+            authUser = 0,
+            dataSyncId = "",
+            accountName = "",
+            accountEmail = "",
+        )
+        SessionStore.save(this, session)
+        statusLabel.text = "Logged in. Returning..."
+        setResult(RESULT_OK)
+        finish()
     }
 }
