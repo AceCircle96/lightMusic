@@ -11,7 +11,6 @@
 //!   currently playing is never evicted.
 
 use crate::quality::Quality;
-use crate::theme::Theme;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -115,17 +114,15 @@ pub struct Settings {
     pub quality: Quality,
     pub cache_mode: CacheMode,
     pub cache_limit: CacheLimit,
-    pub theme: Theme,
 }
 
 impl Settings {
     pub fn to_config(&self) -> String {
         format!(
-            "quality={}\ncache_mode={}\ncache_limit_mb={}\ntheme={}\n",
+            "quality={}\ncache_mode={}\ncache_limit_mb={}\n",
             self.quality.as_str(),
             self.cache_mode.as_str(),
-            self.cache_limit.mb(),
-            self.theme.as_str()
+            self.cache_limit.mb()
         )
     }
 
@@ -144,10 +141,6 @@ impl Settings {
             } else if let Some(v) = line.strip_prefix("cache_limit_mb=") {
                 if let Some(l) = v.trim().parse::<u64>().ok().and_then(CacheLimit::from_mb) {
                     s.cache_limit = l;
-                }
-            } else if let Some(v) = line.strip_prefix("theme=") {
-                if let Some(t) = Theme::from_str(v) {
-                    s.theme = t;
                 }
             }
         }
@@ -404,6 +397,20 @@ impl RamCache {
         self.entries.contains_key(stem)
     }
 
+    /// Drop one entry (stale prefetched song after a queue/quality
+    /// change, or a local file Media Foundation refused). Returns
+    /// bytes freed.
+    pub fn remove(&mut self, stem: &str) -> u64 {
+        match self.entries.remove(stem) {
+            Some(e) => {
+                let size = e.bytes.len() as u64;
+                self.total = self.total.saturating_sub(size);
+                size
+            }
+            None => 0,
+        }
+    }
+
     pub fn total(&self) -> u64 {
         self.total
     }
@@ -412,6 +419,15 @@ impl RamCache {
     /// `protected`, never the new entry) until within the limit.
     /// Returns false when the song alone exceeds the limit.
     pub fn insert(&mut self, stem: &str, bytes: Vec<u8>, protected: Option<&str>) -> bool {
+        self.insert_arc(stem, Arc::new(bytes), protected)
+    }
+
+    pub fn insert_arc(
+        &mut self,
+        stem: &str,
+        bytes: Arc<Vec<u8>>,
+        protected: Option<&str>,
+    ) -> bool {
         let size = bytes.len() as u64;
         if size > self.limit || size < MIN_CACHE_BYTES {
             return false;
@@ -421,13 +437,7 @@ impl RamCache {
         }
         self.seq += 1;
         let seq = self.seq;
-        self.entries.insert(
-            stem.to_string(),
-            RamEntry {
-                bytes: Arc::new(bytes),
-                seq,
-            },
-        );
+        self.entries.insert(stem.to_string(), RamEntry { bytes, seq });
         self.total += size;
         self.evict(protected, Some(stem));
         true
@@ -496,21 +506,18 @@ mod tests {
     #[test]
     fn settings_config_roundtrip_and_defaults() {
         for mode in [CacheMode::Storage, CacheMode::Ram] {
-            for theme in [Theme::Light, Theme::Dark] {
-                for limit in [
-                    CacheLimit::Mb500,
-                    CacheLimit::Gb1,
-                    CacheLimit::Gb2,
-                    CacheLimit::Gb5,
-                ] {
-                    let s = Settings {
-                        quality: Quality::Medium,
-                        cache_mode: mode,
-                        cache_limit: limit,
-                        theme,
-                    };
-                    assert_eq!(Settings::from_config(&s.to_config()), s);
-                }
+            for limit in [
+                CacheLimit::Mb500,
+                CacheLimit::Gb1,
+                CacheLimit::Gb2,
+                CacheLimit::Gb5,
+            ] {
+                let s = Settings {
+                    quality: Quality::Medium,
+                    cache_mode: mode,
+                    cache_limit: limit,
+                };
+                assert_eq!(Settings::from_config(&s.to_config()), s);
             }
         }
         // Old config (quality only) keeps defaults: Penyimpanan + 1 GB.
@@ -518,9 +525,6 @@ mod tests {
         assert_eq!(s.quality, Quality::Low);
         assert_eq!(s.cache_mode, CacheMode::Storage);
         assert_eq!(s.cache_limit, CacheLimit::Gb1);
-        assert_eq!(s.theme, Theme::Light);
-        assert_eq!(Settings::from_config("theme=dark\n").theme, Theme::Dark);
-        assert_eq!(Settings::from_config("theme=aneh\n").theme, Theme::Light);
         assert_eq!(Settings::from_config(""), Settings::default());
         assert_eq!(
             Settings::from_config("cache_mode=ram\ncache_limit_mb=500\n").cache_limit,

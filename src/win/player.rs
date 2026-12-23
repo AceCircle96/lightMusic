@@ -22,18 +22,22 @@ struct Notify {
 }
 
 impl IMFMediaEngineNotify_Impl for Notify_Impl {
-    fn EventNotify(&self, event: u32, _param1: usize, _param2: u32) -> WinResult<()> {
+    fn EventNotify(&self, event: u32, param1: usize, param2: u32) -> WinResult<()> {
         let hwnd = HWND(self.hwnd as *mut core::ffi::c_void);
-        let msg = if MF_MEDIA_ENGINE_EVENT(event as i32) == MF_MEDIA_ENGINE_EVENT_ENDED {
-            Some(WM_PLAYER_ENDED)
-        } else if MF_MEDIA_ENGINE_EVENT(event as i32) == MF_MEDIA_ENGINE_EVENT_ERROR {
-            Some(WM_PLAYER_ERROR)
-        } else {
-            None
-        };
-        if let Some(m) = msg {
+        if MF_MEDIA_ENGINE_EVENT(event as i32) == MF_MEDIA_ENGINE_EVENT_ENDED {
             unsafe {
-                let _ = PostMessageW(Some(hwnd), m, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(Some(hwnd), WM_PLAYER_ENDED, WPARAM(0), LPARAM(0));
+            }
+        } else if MF_MEDIA_ENGINE_EVENT(event as i32) == MF_MEDIA_ENGINE_EVENT_ERROR {
+            // param1 = MF_MEDIA_ENGINE_ERR code, param2 = HRESULT.
+            // Forward both so the UI can log them for diagnosis.
+            unsafe {
+                let _ = PostMessageW(
+                    Some(hwnd),
+                    WM_PLAYER_ERROR,
+                    WPARAM(param1),
+                    LPARAM(param2 as i32 as isize),
+                );
             }
         }
         Ok(())

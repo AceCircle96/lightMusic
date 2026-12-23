@@ -3,21 +3,16 @@
 //! Wire-compatible with SimpMusic Android's LoginSyncClient.
 
 use crate::loginsync;
-use crate::theme::Theme;
-
 use std::cell::RefCell;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-
-use super::theme as win_theme;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect, InvalidateRect,
-    SetBkMode, SetTextColor, COLOR_WINDOW, DT_LEFT, DT_TOP, DT_WORDBREAK, PAINTSTRUCT,
-    TRANSPARENT,
+    COLOR_WINDOW, DT_LEFT, DT_TOP, DT_WORDBREAK, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -31,7 +26,6 @@ struct QrState {
     uri: Option<String>,
     status: String,
     stop: Arc<AtomicBool>,
-    theme: Theme,
 }
 
 thread_local! {
@@ -42,7 +36,7 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-pub fn open_login_dialog(parent: HWND, theme: Theme) {
+pub fn open_login_dialog(parent: HWND) {
     unsafe {
         let hinstance = GetModuleHandleW(None).unwrap_or_default();
         let class = w!("lightMusicQr");
@@ -79,10 +73,8 @@ pub fn open_login_dialog(parent: HWND, theme: Theme) {
                     uri: None,
                     status: "Preparing QR...".into(),
                     stop: stop.clone(),
-                    theme,
                 })
             });
-            win_theme::apply(hwnd, theme);
             let _ = ShowWindow(hwnd, SW_SHOW);
             spawn_server(hwnd, parent.0 as isize, stop);
         }
@@ -324,20 +316,11 @@ unsafe extern "system" fn qr_wndproc(
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
-        WM_ERASEBKGND => match win_theme::erase_background(hwnd, wparam) {
-            Some(result) => result,
-            None => DefWindowProcW(hwnd, msg, wparam, lparam),
-        },
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
             QR.with(|q| {
                 if let Some(state) = q.borrow().as_ref() {
-                    let _ = SetBkMode(hdc, TRANSPARENT);
-                    let _ = SetTextColor(
-                        hdc,
-                        win_theme::color(state.theme.palette().text),
-                    );
                     // Status text at the top, wrapped manually by DrawText.
                     let mut rect = RECT {
                         left: 16,

@@ -4,9 +4,11 @@ pub mod innertube;
 pub mod loginsync;
 pub mod model;
 pub mod net;
+pub mod player;
+pub mod prefetch;
 pub mod quality;
+pub mod route;
 pub mod slider;
-pub mod theme;
 
 #[cfg(windows)]
 pub mod win;

@@ -1,8 +1,8 @@
 //! Main window: plain default Win32 controls, CoopAndreas-Server style,
 //! arranged like Apple Music (square cover left, title/artist right,
-//! transport below, plain text list). Visual style unchanged: plain
-//! controls in Light or Dark, no blur/cards. The list is owner-drawn
-//! only so each row can show a 32x32 album thumbnail beside its text.
+//! transport below, plain text list). Visual style unchanged: default
+//! controls on white, no theme/blur/cards. The list is owner-drawn only
+//! so each row can show a 32x32 album thumbnail beside its text.
 
 use super::art;
 use super::login::{open_login_dialog, WM_LOGIN_DONE};
@@ -10,7 +10,6 @@ use super::settings::{
     open_settings_dialog, post_clear_result, WM_CLEAR_CACHE, WM_SETTINGS_CHANGED,
 };
 use super::player::{Player, WM_PLAYER_ENDED, WM_PLAYER_ERROR};
-use super::theme as win_theme;
 use super::dpapi;
 use super::log;
 use crate::model::{ListItem, PlaylistEntry, Session, Song};
@@ -99,9 +98,22 @@ struct CacheJob {
     current: Arc<Mutex<Option<String>>>,
 }
 
+/// Background work (cache download, thumbnails, prefetch) runs
+/// below normal priority so it never stutters a foreground game
+/// on a 2-core laptop.
+fn lower_thread_priority() {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+    };
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
 fn spawn_cache_worker() -> mpsc::Sender<CacheJob> {
     let (tx, rx) = mpsc::channel::<CacheJob>();
     std::thread::spawn(move || {
+        lower_thread_priority();
         let mut queue: VecDeque<CacheJob> = VecDeque::new();
         loop {
             if queue.is_empty() {
@@ -142,9 +154,13 @@ fn run_cache_job(job: CacheJob) {
                 return;
             }
             let ext = cache::ext_from_stream_url(&job.url);
-            let part = dir.join(format!("{}.{ext}.part", job.stem));
+            let part = dir.join(format!("{}.{ext}.{}.part", job.stem, part_counter()));
             let dest = dir.join(format!("{}.{ext}", job.stem));
-            let ok = net::download_stream_to_file(&job.url, &part, job.limit).is_ok()
+            let dl = net::download_stream_to_file(&job.url, &part, job.limit);
+            if let Err(e) = &dl {
+                log::log(&format!("cache download failed for {}: {}", job.stem, net::sanitize(e)));
+            }
+            let ok = dl.is_ok()
                 && job.epoch == job.epoch_ref.load(Ordering::SeqCst)
                 && std::fs::rename(&part, &dest).is_ok();
             if ok {
@@ -158,7 +174,11 @@ fn run_cache_job(job: CacheJob) {
             if job.ram.lock().map(|r| r.contains(&job.stem)).unwrap_or(true) {
                 return;
             }
-            if let Ok(bytes) = net::download_stream_bytes(&job.url, job.limit) {
+            let dl = net::download_stream_bytes(&job.url, job.limit);
+            if let Err(e) = &dl {
+                log::log(&format!("cache download failed for {}: {}", job.stem, net::sanitize(e)));
+            }
+            if let Ok(bytes) = dl {
                 if job.epoch == job.epoch_ref.load(Ordering::SeqCst) {
                     if let Ok(mut ram) = job.ram.lock() {
                         ram.insert(&job.stem, bytes, current.as_deref());
@@ -168,6 +188,118 @@ fn run_cache_job(job: CacheJob) {
         }
     }
 }
+fn part_counter() -> u64 {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    COUNTER.fetch_add(1, Ordering::SeqCst)
+}
+
+/// A song ready to play from local storage/RAM.
+enum LocalSource {
+    File(std::path::PathBuf),
+    Bytes(Arc<Vec<u8>>),
+}
+
+/// Direct path: resolve via InnerTube (no yt-dlp process), download
+/// the whole song into the cache, return the local copy to play.
+/// Media Foundation never sees the remote googlevideo URL (it
+/// refuses mobile-client URLs; live test 2026-12-23). Runs on a
+/// background thread at below-normal priority. `epoch` is the
+/// Clear-cache guard for prefetch downloads; a play download passes
+/// None so clearing the cache cannot strand the song being started.
+#[allow(clippy::too_many_arguments)]
+fn fetch_direct_to_cache(
+    video_id: &str,
+    quality: crate::quality::Quality,
+    stem: &str,
+    mode: CacheMode,
+    limit: u64,
+    dir: Option<std::path::PathBuf>,
+    ram: Arc<Mutex<RamCache>>,
+    current: Arc<Mutex<Option<String>>>,
+    epoch: Option<(u64, Arc<AtomicU64>)>,
+) -> Result<LocalSource, String> {
+    let cleared = |epoch: &Option<(u64, Arc<AtomicU64>)>| {
+        epoch
+            .as_ref()
+            .map(|(e, r)| *e != r.load(Ordering::SeqCst))
+            .unwrap_or(false)
+    };
+    match mode {
+        CacheMode::Storage => {
+            let dir = dir.ok_or("cache folder is not available")?;
+            if let Some(path) = cache::find_cached(&dir, stem) {
+                cache::touch(&dir, stem, net::epoch_secs());
+                return Ok(LocalSource::File(path));
+            }
+            std::fs::create_dir_all(&dir).map_err(|e| format!("cache folder: {e}"))?;
+            let part = dir.join(format!("{stem}.m4a.{}.part", part_counter()));
+            // Direct download with UA/range variants per client
+            // (ANDROID_VR, then IOS); attempts are logged without
+            // URLs. yt-dlp is the caller's fallback, never used
+            // here — prefetch in particular must stay process-free.
+            let result = net::download_direct_to_file(
+                video_id,
+                quality,
+                &part,
+                limit,
+                stem,
+                &|line| log::log(line),
+            )
+            .and_then(|(_bytes, ext)| {
+                if cleared(&epoch) {
+                    return Err("cache cleared during download".into());
+                }
+                let dest = dir.join(format!("{stem}.{ext}"));
+                match std::fs::rename(&part, &dest) {
+                    Ok(()) => Ok(dest),
+                    Err(_) if dest.is_file() => Ok(dest), // raced another download
+                    Err(e) => Err(format!("cache store: {e}")),
+                }
+            });
+            match result {
+                Ok(dest) => {
+                    let _ = std::fs::remove_file(&part);
+                    cache::touch(&dir, stem, net::epoch_secs());
+                    let cur = current.lock().ok().and_then(|g| g.clone());
+                    let protected: Vec<&str> =
+                        [Some(stem), cur.as_deref()].into_iter().flatten().collect();
+                    cache::enforce_disk_limit(&dir, limit, &protected);
+                    Ok(LocalSource::File(dest))
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(&part);
+                    Err(e)
+                }
+            }
+        }
+        CacheMode::Ram => {
+            if let Ok(mut ram) = ram.lock() {
+                if let Some(bytes) = ram.get(stem) {
+                    return Ok(LocalSource::Bytes(bytes));
+                }
+            }
+            let (bytes, _ext) = net::download_direct_bytes(
+                video_id,
+                quality,
+                limit,
+                stem,
+                &|line| log::log(line),
+            )?;
+            let bytes = Arc::new(bytes);
+            if cleared(&epoch) {
+                return Err("cache cleared during download".into());
+            }
+            let cur = current.lock().ok().and_then(|g| g.clone());
+            if let Ok(mut ram) = ram.lock() {
+                // May decline (song alone over limit); the bytes are
+                // still returned so playback can use them once.
+                ram.insert_arc(stem, bytes.clone(), cur.as_deref());
+            }
+            Ok(LocalSource::Bytes(bytes))
+        }
+    }
+}
+
 const SS_BITMAP: u32 = 0x0000_000E;
 const SS_CENTERIMAGE: u32 = 0x0000_0200;
 const IMAGE_BITMAP: usize = 0;
@@ -183,10 +315,23 @@ enum UiMsg {
         items: Vec<ListItem>,
         heading: String,
     },
+    /// yt-dlp fallback resolved a remote stream URL.
     StreamReady {
         gen: u64,
         url: String,
         stem: String,
+    },
+    /// Direct path downloaded the song; play the local copy.
+    LocalReady {
+        gen: u64,
+        stem: String,
+        source: LocalSource,
+    },
+    /// Direct resolve/download failed; fall back to yt-dlp.
+    DirectFailed {
+        gen: u64,
+        stem: String,
+        message: String,
     },
     StreamError {
         gen: u64,
@@ -202,6 +347,19 @@ enum UiMsg {
     ArtReady {
         gen: u64,
         bytes: Vec<u8>,
+    },
+    /// Delayed trigger to prefetch the next song's stream.
+    PrefetchTick {
+        gen: u64,
+    },
+    /// Next song finished downloading into the cache.
+    PrefetchReady {
+        gen: u64,
+        stem: String,
+    },
+    PrefetchFailed {
+        stem: String,
+        message: String,
     },
 }
 
@@ -226,6 +384,9 @@ struct App {
     /// Bumped on every play request so a slow stream resolve for a
     /// song the user already skipped is dropped.
     play_gen: u64,
+    /// Mirror of play_gen for background threads (yt-dlp gate:
+    /// a skipped song waiting for the gate must not spawn).
+    play_gen_shared: Arc<AtomicU64>,
     seeking: bool,
     settings: Settings,
     ram_cache: Arc<Mutex<RamCache>>,
@@ -242,6 +403,22 @@ struct App {
     thumb_order: VecDeque<String>,
     thumb_pending: HashSet<String>,
     thumb_failed: HashSet<String>,
+    /// Stem of the next song already downloaded into the cache.
+    prefetched: Option<String>,
+    /// Stem currently being prefetched (one at a time).
+    prefetch_in_flight: Option<String>,
+    /// Stems with a direct download in flight (play or prefetch),
+    /// so the same song is never downloaded twice at once.
+    downloading: HashSet<String>,
+    /// Playback paths already tried for the current song.
+    attempts: crate::route::Attempts,
+    /// What Media Foundation is playing right now (MF-error retry).
+    source_kind: Option<crate::route::SourceKind>,
+    /// Stem the current play request is waiting on (its prefetch
+    /// download was already in flight when the song changed).
+    awaiting_stem: Option<String>,
+    /// play_gen a prefetch was already scheduled for (no spam).
+    prefetch_scheduled_gen: u64,
 }
 
 thread_local! {
@@ -489,6 +666,7 @@ impl App {
         self.queue_index = index;
         let song = self.queue[index].clone();
         self.play_gen += 1;
+        self.play_gen_shared.store(self.play_gen, Ordering::SeqCst);
         let gen = self.play_gen;
         self.set_now(&song.title, &song.artist, song.thumbnail_url.as_deref());
         unsafe { set_text(self.play_btn, "Pause") }
@@ -497,38 +675,125 @@ impl App {
             *cur = Some(stem.clone());
         }
         self.current_cache_path = None;
-        // Cache hit: play straight from storage/RAM, no yt-dlp, no
-        // "Loading stream...".
+        self.attempts = crate::route::Attempts::new();
+        self.source_kind = None;
+        self.awaiting_stem = None;
+        // A prefetched next song that is not this song is stale
+        // (manual pick / queue change): drop it, RAM bytes included.
+        if let Some(old) = self.prefetched.take() {
+            if old != stem {
+                self.drop_prefetched(&old);
+            }
+        }
+        // Cache hit (includes a prefetched next song): play straight
+        // from storage/RAM, no resolve, no download.
+        if self.play_from_cache(&stem) {
+            return;
+        }
+        // Its prefetch download is already running: wait for it
+        // instead of downloading the same song twice.
+        if self.downloading.contains(&stem) {
+            self.awaiting_stem = Some(stem);
+            self.status("Loading stream...");
+            return;
+        }
+        self.status("Loading stream...");
+        self.start_direct_download(gen, &song, stem);
+    }
+
+    /// Drop a stale prefetched entry. Storage files simply stay in
+    /// the cache under LRU; RAM bytes are removed at once so only
+    /// the one relevant prefetched song ever sits in memory.
+    fn drop_prefetched(&mut self, stem: &str) {
+        if self.settings.cache_mode == CacheMode::Ram {
+            if let Ok(mut ram) = self.ram_cache.lock() {
+                ram.remove(stem);
+            }
+        }
+    }
+
+    /// Play `stem` from the cache if present. Returns true on a hit.
+    fn play_from_cache(&mut self, stem: &str) -> bool {
         match self.settings.cache_mode {
             CacheMode::Storage => {
                 if let Some(dir) = super::data_dir().map(|d| cache::cache_dir(&d)) {
-                    if let Some(path) = cache::find_cached(&dir, &stem) {
-                        cache::touch(&dir, &stem, net::epoch_secs());
+                    if let Some(path) = cache::find_cached(&dir, stem) {
+                        cache::touch(&dir, stem, net::epoch_secs());
                         self.current_cache_path = Some(path.clone());
-                        self.start_playing(&cache::path_to_file_url(&path), true);
-                        return;
+                        self.start_playing(
+                            &cache::path_to_file_url(&path),
+                            crate::route::SourceKind::Local,
+                            true,
+                        );
+                        return true;
                     }
                 }
+                false
             }
             CacheMode::Ram => {
-                let hit = self
-                    .ram_cache
-                    .lock()
-                    .ok()
-                    .and_then(|mut ram| ram.get(&stem));
-                if let Some(bytes) = hit {
-                    self.start_playing_bytes(&bytes, &stem);
-                    return;
+                let hit = self.ram_cache.lock().ok().and_then(|mut ram| ram.get(stem));
+                match hit {
+                    Some(bytes) => {
+                        self.start_playing_bytes(&bytes, stem, true);
+                        true
+                    }
+                    None => false,
                 }
             }
         }
-        self.status("Loading stream...");
+    }
+
+    /// Direct path for the song being started: resolve + download
+    /// into the cache on a low-priority thread, then play local.
+    /// Any failure falls back to yt-dlp streaming.
+    fn start_direct_download(&mut self, gen: u64, song: &Song, stem: String) {
+        self.attempts.mark(crate::route::PlayPath::DirectDownload);
+        self.downloading.insert(stem.clone());
         let hwnd = self.hwnd.0 as isize;
+        let video_id = song.video_id.clone();
         let quality = self.settings.quality;
-        std::thread::spawn(move || match net::resolve_stream(&song.video_id, quality) {
-            Ok(url) => post(hwnd, UiMsg::StreamReady { gen, url, stem }),
-            Err(e) => post(hwnd, UiMsg::StreamError { gen, message: e }),
+        let mode = self.settings.cache_mode;
+        let limit = self.settings.cache_limit.bytes();
+        let dir = super::data_dir().map(|d| cache::cache_dir(&d));
+        let ram = self.ram_cache.clone();
+        let current = self.current_stem.clone();
+        std::thread::spawn(move || {
+            lower_thread_priority();
+            match fetch_direct_to_cache(
+                &video_id, quality, &stem, mode, limit, dir, ram, current, None,
+            ) {
+                Ok(source) => post(hwnd, UiMsg::LocalReady { gen, stem, source }),
+                Err(message) => post(hwnd, UiMsg::DirectFailed { gen, stem, message }),
+            }
         });
+    }
+
+    /// yt-dlp fallback: resolve a remote stream URL (below-normal
+    /// priority process) and stream it, caching in the background.
+    /// A global gate in net.rs allows only one yt-dlp process in
+    /// the whole app; if this song is skipped while waiting for
+    /// the gate, no process is spawned for it at all.
+    fn start_ytdlp_stream(&mut self, gen: u64, song: &Song, stem: String) {
+        self.attempts.mark(crate::route::PlayPath::YtdlpStream);
+        let hwnd = self.hwnd.0 as isize;
+        let video_id = song.video_id.clone();
+        let quality = self.settings.quality;
+        let play_gen_shared = self.play_gen_shared.clone();
+        std::thread::spawn(move || {
+            lower_thread_priority();
+            let still_wanted =
+                || play_gen_shared.load(Ordering::SeqCst) == gen;
+            match net::resolve_stream_ytdlp(&video_id, quality, &still_wanted, &|msg| {
+                log::log(msg)
+            }) {
+                Ok(url) => post(hwnd, UiMsg::StreamReady { gen, url, stem }),
+                Err(e) => post(hwnd, UiMsg::StreamError { gen, message: e }),
+            }
+        });
+    }
+
+    fn current_song(&self) -> Option<Song> {
+        self.queue.get(self.queue_index).cloned()
     }
 
     fn apply_volume(&self) {
@@ -538,7 +803,12 @@ impl App {
         }
     }
 
-    fn start_playing(&mut self, source: &str, from_cache: bool) {
+    fn start_playing(
+        &mut self,
+        source: &str,
+        kind: crate::route::SourceKind,
+        from_cache: bool,
+    ) {
         let Some(player) = &self.player else {
             self.status("Media Foundation player is not available.");
             return;
@@ -549,10 +819,12 @@ impl App {
         }
         self.apply_volume();
         player.play();
+        self.source_kind = Some(kind);
         self.status(if from_cache { "Playing (cache)." } else { "Playing." });
+        self.schedule_prefetch();
     }
 
-    fn start_playing_bytes(&mut self, bytes: &[u8], stem: &str) {
+    fn start_playing_bytes(&mut self, bytes: &[u8], stem: &str, from_cache: bool) {
         let Some(player) = &self.player else {
             self.status("Media Foundation player is not available.");
             return;
@@ -563,7 +835,199 @@ impl App {
         }
         self.apply_volume();
         player.play();
-        self.status("Playing (cache).");
+        self.source_kind = Some(crate::route::SourceKind::Local);
+        self.status(if from_cache { "Playing (cache)." } else { "Playing." });
+        self.schedule_prefetch();
+    }
+
+    /// A few seconds into the current song, download the next
+    /// song into the cache in the background (low priority) so the
+    /// song change is a plain cache hit. One schedule per song;
+    /// failures are silent and the normal play path still works.
+    fn schedule_prefetch(&mut self) {
+        if self.prefetch_scheduled_gen == self.play_gen {
+            return;
+        }
+        self.prefetch_scheduled_gen = self.play_gen;
+        let gen = self.play_gen;
+        let hwnd = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            lower_thread_priority();
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            post(hwnd, UiMsg::PrefetchTick { gen });
+        });
+    }
+
+    fn next_stem(&self) -> Option<String> {
+        self.queue
+            .get(self.queue_index + 1)
+            .map(|s| cache::key_stem(&s.video_id, self.settings.quality))
+    }
+
+    fn on_prefetch_tick(&mut self, gen: u64) {
+        if gen != self.play_gen {
+            return; // song already changed
+        }
+        let Some(next) = self.queue.get(self.queue_index + 1).cloned() else {
+            return;
+        };
+        let stem = cache::key_stem(&next.video_id, self.settings.quality);
+        let cached = match self.settings.cache_mode {
+            CacheMode::Storage => super::data_dir()
+                .map(|d| cache::cache_dir(&d))
+                .map(|dir| cache::find_cached(&dir, &stem).is_some())
+                .unwrap_or(false),
+            CacheMode::Ram => self
+                .ram_cache
+                .lock()
+                .map(|r| r.contains(&stem))
+                .unwrap_or(false),
+        };
+        if !crate::prefetch::should_prefetch(
+            Some(&stem),
+            cached,
+            self.prefetched.as_deref(),
+            self.prefetch_in_flight.as_deref(),
+        ) || self.downloading.contains(&stem)
+        {
+            return;
+        }
+        self.prefetch_in_flight = Some(stem.clone());
+        self.downloading.insert(stem.clone());
+        let hwnd = self.hwnd.0 as isize;
+        let quality = self.settings.quality;
+        let mode = self.settings.cache_mode;
+        let limit = self.settings.cache_limit.bytes();
+        let dir = super::data_dir().map(|d| cache::cache_dir(&d));
+        let ram = self.ram_cache.clone();
+        let current = self.current_stem.clone();
+        let epoch = Some((self.cache_epoch.load(Ordering::SeqCst), self.cache_epoch.clone()));
+        std::thread::spawn(move || {
+            lower_thread_priority();
+            match fetch_direct_to_cache(
+                &next.video_id, quality, &stem, mode, limit, dir, ram, current, epoch,
+            ) {
+                Ok(_) => post(hwnd, UiMsg::PrefetchReady { gen, stem }),
+                Err(message) => post(hwnd, UiMsg::PrefetchFailed { stem, message }),
+            }
+        });
+    }
+
+    fn on_prefetch_ready(&mut self, gen: u64, stem: String) {
+        self.downloading.remove(&stem);
+        if self.prefetch_in_flight.as_deref() == Some(stem.as_str()) {
+            self.prefetch_in_flight = None;
+        }
+        // The song changed to this one while it was downloading:
+        // play it from the cache now.
+        if self.awaiting_stem.as_deref() == Some(stem.as_str()) {
+            self.awaiting_stem = None;
+            if self.play_from_cache(&stem) {
+                return;
+            }
+            // Downloaded but not found (cleared/evicted meanwhile):
+            // fall through to the yt-dlp fallback for this song.
+            self.attempts.mark(crate::route::PlayPath::DirectDownload);
+            if let Some(song) = self.current_song() {
+                let gen = self.play_gen;
+                self.start_ytdlp_stream(gen, &song, stem);
+            }
+            return;
+        }
+        if gen != self.play_gen {
+            // Queue moved on while downloading: stale prefetch.
+            self.drop_prefetched(&stem);
+            return;
+        }
+        let next = self.next_stem();
+        if crate::prefetch::accept(&stem, next.as_deref()) {
+            self.prefetched = Some(stem);
+        } else {
+            self.drop_prefetched(&stem);
+        }
+    }
+
+    fn on_prefetch_failed(&mut self, stem: String, message: String) {
+        // Prefetch is direct-only and silent in the UI, but the
+        // log keeps the (sanitized) reason for diagnosis.
+        log::log(&format!("prefetch failed for {stem}: {}", net::sanitize(&message)));
+        self.downloading.remove(&stem);
+        if self.prefetch_in_flight.as_deref() == Some(stem.as_str()) {
+            self.prefetch_in_flight = None;
+        }
+        // Waiting on this download to start the current song: the
+        // direct path just failed, so use the yt-dlp fallback.
+        if self.awaiting_stem.as_deref() == Some(stem.as_str()) {
+            self.awaiting_stem = None;
+            self.attempts.mark(crate::route::PlayPath::DirectDownload);
+            if let Some(song) = self.current_song() {
+                let gen = self.play_gen;
+                self.status("Loading stream...");
+                self.start_ytdlp_stream(gen, &song, stem);
+            }
+        }
+    }
+
+    fn on_local_ready(&mut self, gen: u64, stem: String, source: LocalSource) {
+        self.downloading.remove(&stem);
+        if gen != self.play_gen {
+            // User skipped, unless this play request is waiting on
+            // that very download (started by an earlier request).
+            if self.awaiting_stem.as_deref() == Some(stem.as_str()) {
+                self.awaiting_stem = None;
+                self.play_from_cache(&stem);
+            }
+            return;
+        }
+        self.awaiting_stem = None;
+        match source {
+            LocalSource::File(path) => {
+                self.current_cache_path = Some(path.clone());
+                self.start_playing(
+                    &cache::path_to_file_url(&path),
+                    crate::route::SourceKind::Local,
+                    false,
+                );
+            }
+            LocalSource::Bytes(bytes) => {
+                self.start_playing_bytes(&bytes, &stem, false);
+            }
+        }
+    }
+
+    fn on_direct_failed(&mut self, gen: u64, stem: String, message: String) {
+        self.downloading.remove(&stem);
+        log::log(&format!("direct path failed for {stem}: {}", net::sanitize(&message)));
+        if gen != self.play_gen && self.awaiting_stem.as_deref() != Some(stem.as_str()) {
+            return;
+        }
+        self.awaiting_stem = None;
+        match self.attempts.on_direct_failure() {
+            Some(crate::route::PlayPath::YtdlpStream) => {
+                if let Some(song) = self.current_song() {
+                    let gen = self.play_gen;
+                    self.start_ytdlp_stream(gen, &song, stem);
+                }
+            }
+            _ => {
+                self.status(&message);
+                unsafe { set_text(self.play_btn, "Play") }
+            }
+        }
+    }
+
+    fn enqueue_cache(&self, stem: String, url: String) {
+        let _ = self.cache_tx.send(CacheJob {
+            stem,
+            url,
+            mode: self.settings.cache_mode,
+            limit: self.settings.cache_limit.bytes(),
+            dir: super::data_dir().map(|d| cache::cache_dir(&d)),
+            epoch: self.cache_epoch.load(Ordering::SeqCst),
+            epoch_ref: self.cache_epoch.clone(),
+            ram: self.ram_cache.clone(),
+            current: self.current_stem.clone(),
+        });
     }
 
     fn play_from_list(&mut self, list_index: usize) {
@@ -618,28 +1082,69 @@ impl App {
             return; // user already skipped
         }
         // Title/artist/cover were set when the song was queued.
-        self.start_playing(&url, false);
+        self.start_playing(&url, crate::route::SourceKind::RemoteYtdlp, false);
         // Cache this song in the background (one download at a time)
         // so the next play is instant. Failure never disturbs playback.
-        let _ = self.cache_tx.send(CacheJob {
-            stem,
-            url,
-            mode: self.settings.cache_mode,
-            limit: self.settings.cache_limit.bytes(),
-            dir: super::data_dir().map(|d| cache::cache_dir(&d)),
-            epoch: self.cache_epoch.load(Ordering::SeqCst),
-            epoch_ref: self.cache_epoch.clone(),
-            ram: self.ram_cache.clone(),
-            current: self.current_stem.clone(),
-        });
+        self.enqueue_cache(stem, url);
+    }
+
+    /// Media Foundation refused the current source: retry once
+    /// through the path not yet tried for this song (remote yt-dlp
+    /// stream -> direct download to local; local copy -> yt-dlp
+    /// stream, dropping the refused cache entry first). Attempts
+    /// are tracked per song, so this can never loop.
+    fn on_player_error(&mut self) {
+        let Some(kind) = self.source_kind else {
+            self.status("Media Foundation error while playing the stream.");
+            return;
+        };
+        let Some(song) = self.current_song() else {
+            self.status("Media Foundation error while playing the stream.");
+            return;
+        };
+        let stem = cache::key_stem(&song.video_id, self.settings.quality);
+        let gen = self.play_gen;
+        match self.attempts.on_mf_error(kind) {
+            Some(crate::route::PlayPath::DirectDownload) => {
+                self.source_kind = None;
+                self.status("Loading stream...");
+                if self.downloading.contains(&stem) {
+                    self.awaiting_stem = Some(stem);
+                } else {
+                    self.start_direct_download(gen, &song, stem);
+                }
+            }
+            Some(crate::route::PlayPath::YtdlpStream) => {
+                // The local copy was refused; do not serve it again.
+                if let Some(path) = self.current_cache_path.take() {
+                    let _ = std::fs::remove_file(path);
+                }
+                if let Ok(mut ram) = self.ram_cache.lock() {
+                    ram.remove(&stem);
+                }
+                self.source_kind = None;
+                self.status("Loading stream...");
+                self.start_ytdlp_stream(gen, &song, stem);
+            }
+            _ => {
+                self.source_kind = None;
+                self.status("Media Foundation error while playing the stream.");
+                unsafe { set_text(self.play_btn, "Play") }
+            }
+        }
     }
 
     fn apply_settings(&mut self, settings: Settings) {
+        if settings.quality != self.settings.quality
+            || settings.cache_mode != self.settings.cache_mode
+        {
+            // Prefetched song is for the old quality/mode; drop it.
+            if let Some(old) = self.prefetched.take() {
+                self.drop_prefetched(&old);
+            }
+        }
         self.settings = settings;
         save_settings(settings);
-        // Invalidate-only repaint, so this is safe while the
-        // settings dialog (modal) is still open.
-        unsafe { win_theme::apply(self.hwnd, settings.theme) };
         let current = self.current_stem.lock().ok().and_then(|g| g.clone());
         if let Ok(mut ram) = self.ram_cache.lock() {
             ram.set_limit(settings.cache_limit.bytes(), current.as_deref());
@@ -659,6 +1164,7 @@ impl App {
     fn clear_cache(&mut self) -> String {
         // Discard any queued/in-flight cache download result.
         self.cache_epoch.fetch_add(1, Ordering::SeqCst);
+        self.prefetched = None;
         match self.settings.cache_mode {
             CacheMode::Storage => {
                 let Some(dir) = super::data_dir().map(|d| cache::cache_dir(&d)) else {
@@ -719,9 +1225,12 @@ impl App {
         self.thumb_pending.insert(url.to_string());
         let hwnd = self.hwnd.0 as isize;
         let url = url.to_string();
-        std::thread::spawn(move || match net::fetch_bytes(&url) {
-            Ok(bytes) => post(hwnd, UiMsg::ThumbReady { url, bytes }),
-            Err(_) => post(hwnd, UiMsg::ThumbFailed { url }),
+        std::thread::spawn(move || {
+            lower_thread_priority();
+            match net::fetch_bytes(&url) {
+                Ok(bytes) => post(hwnd, UiMsg::ThumbReady { url, bytes }),
+                Err(_) => post(hwnd, UiMsg::ThumbFailed { url }),
+            }
         });
     }
 
@@ -767,6 +1276,7 @@ impl App {
         let hwnd = self.hwnd.0 as isize;
         let url = url.to_string();
         std::thread::spawn(move || {
+            lower_thread_priority();
             if let Ok(bytes) = net::fetch_bytes(&url) {
                 post(hwnd, UiMsg::ArtReady { gen, bytes });
             }
@@ -815,25 +1325,13 @@ impl App {
             ListItem::Playlist(pl) => (pl.display(), pl.thumbnail_url.clone()),
         };
         let selected = dis.itemState.0 & ODS_SELECTED.0 != 0;
-        let theme = win_theme::current();
-        let palette = theme.palette();
         unsafe {
-            // Dark selection needs its own brush (deleted after
-            // the fill); everything else reuses cached/system ones.
-            let mut owned_bg = None;
-            let bg = if selected && theme.is_dark() {
-                let brush = CreateSolidBrush(win_theme::color(palette.selection));
-                owned_bg = Some(brush);
-                brush
-            } else if selected {
+            let bg = if selected {
                 GetSysColorBrush(COLOR_HIGHLIGHT)
             } else {
-                win_theme::background_brush(theme)
+                GetSysColorBrush(COLOR_WINDOW)
             };
             let _ = FillRect(dis.hDC, &dis.rcItem, bg);
-            if let Some(brush) = owned_bg {
-                let _ = DeleteObject(brush.into());
-            }
             // Cover box at left, vertically centered.
             let box_x = dis.rcItem.left + 4;
             let box_y = dis.rcItem.top + (ROW_H - 32) / 2;
@@ -847,11 +1345,7 @@ impl App {
                     let _ = DeleteDC(mem);
                 }
                 None => {
-                    let gray = CreateSolidBrush(if theme.is_dark() {
-                        win_theme::color(palette.placeholder)
-                    } else {
-                        windows::Win32::Foundation::COLORREF(GetSysColor(COLOR_GRAYTEXT))
-                    });
+                    let gray = CreateSolidBrush(windows::Win32::Foundation::COLORREF(GetSysColor(COLOR_GRAYTEXT)));
                     let r = RECT {
                         left: box_x,
                         top: box_y,
@@ -865,19 +1359,11 @@ impl App {
             let _ = SetBkMode(dis.hDC, TRANSPARENT);
             let _ = SetTextColor(
                 dis.hDC,
-                if theme.is_dark() {
-                    win_theme::color(if selected {
-                        palette.selection_text
-                    } else {
-                        palette.text
-                    })
+                windows::Win32::Foundation::COLORREF(GetSysColor(if selected {
+                    COLOR_HIGHLIGHTTEXT
                 } else {
-                    windows::Win32::Foundation::COLORREF(GetSysColor(if selected {
-                        COLOR_HIGHLIGHTTEXT
-                    } else {
-                        COLOR_WINDOWTEXT
-                    }))
-                },
+                    COLOR_WINDOWTEXT
+                })),
             );
             let mut text_rect = RECT {
                 left: box_x + 40,
@@ -983,13 +1469,6 @@ unsafe extern "system" fn slider_subclass(
     _id: usize,
     data: usize,
 ) -> LRESULT {
-    // Themed trackbars can keep a stale white background after a
-    // theme switch; erase with the theme background ourselves.
-    if msg == WM_ERASEBKGND {
-        if let Some(result) = win_theme::erase_background(hwnd, wparam) {
-            return result;
-        }
-    }
     let dragging = GetCapture() == hwnd;
     let is_down = msg == WM_LBUTTONDOWN;
     let is_move = msg == WM_MOUSEMOVE && dragging && (wparam.0 & 0x0001) != 0;
@@ -1059,8 +1538,6 @@ unsafe extern "system" fn wndproc(
 ) -> LRESULT {
     match msg {
         WM_CREATE => {
-            let settings = load_settings();
-            win_theme::apply(hwnd, settings.theme);
             let search_edit = make_control(
                 hwnd,
                 w!("EDIT"),
@@ -1069,12 +1546,12 @@ unsafe extern "system" fn wndproc(
                 12, 12, 420, 26, ID_SEARCH_EDIT,
             );
             let _ = SetWindowSubclass(search_edit, Some(edit_subclass), 1, 0);
-            make_control(hwnd, w!("BUTTON"), "Search", WINDOW_STYLE(BS_OWNERDRAW as u32), 440, 12, 70, 26, ID_SEARCH_BTN);
-            make_control(hwnd, w!("BUTTON"), "My Playlists", WINDOW_STYLE(BS_OWNERDRAW as u32), 518, 12, 110, 26, ID_PLAYLISTS_BTN);
-            make_control(hwnd, w!("BUTTON"), "QR Login", WINDOW_STYLE(BS_OWNERDRAW as u32), 636, 12, 92, 26, ID_LOGIN_BTN);
-            make_control(hwnd, w!("BUTTON"), "Settings", WINDOW_STYLE(BS_OWNERDRAW as u32), 636, 12, 92, 26, ID_SETTING_BTN);
+            make_control(hwnd, w!("BUTTON"), "Search", WINDOW_STYLE(BS_PUSHBUTTON as u32), 440, 12, 70, 26, ID_SEARCH_BTN);
+            make_control(hwnd, w!("BUTTON"), "My Playlists", WINDOW_STYLE(BS_PUSHBUTTON as u32), 518, 12, 110, 26, ID_PLAYLISTS_BTN);
+            make_control(hwnd, w!("BUTTON"), "QR Login", WINDOW_STYLE(BS_PUSHBUTTON as u32), 636, 12, 92, 26, ID_LOGIN_BTN);
+            make_control(hwnd, w!("BUTTON"), "Settings", WINDOW_STYLE(BS_PUSHBUTTON as u32), 636, 12, 92, 26, ID_SETTING_BTN);
             let account_label = make_control(hwnd, w!("STATIC"), "", WINDOW_STYLE::default(), 12, 44, 600, 20, ID_ACCOUNT);
-            make_control(hwnd, w!("BUTTON"), "Logout", WINDOW_STYLE(BS_OWNERDRAW as u32), 636, 40, 92, 24, ID_LOGOUT_BTN);
+            make_control(hwnd, w!("BUTTON"), "Logout", WINDOW_STYLE(BS_PUSHBUTTON as u32), 636, 40, 92, 24, ID_LOGOUT_BTN);
             let list = make_control(
                 hwnd,
                 w!("LISTBOX"),
@@ -1121,10 +1598,10 @@ unsafe extern "system" fn wndproc(
             }
             let artist_label = make_control(hwnd, w!("STATIC"), "", WINDOW_STYLE::default(), 144, 438, 560, 22, ID_ARTIST);
             make_control(hwnd, w!("STATIC"), "", WINDOW_STYLE::default(), 12, 594, 716, 20, ID_NOW);
-            make_control(hwnd, w!("BUTTON"), "<<", WINDOW_STYLE(BS_OWNERDRAW as u32), 144, 470, 60, 28, ID_PREV);
-            let play_btn = make_control(hwnd, w!("BUTTON"), "Play", WINDOW_STYLE(BS_OWNERDRAW as u32), 212, 470, 90, 28, ID_PLAY);
-            make_control(hwnd, w!("BUTTON"), ">>", WINDOW_STYLE(BS_OWNERDRAW as u32), 310, 470, 60, 28, ID_NEXT);
-            make_control(hwnd, w!("BUTTON"), "Open / Play", WINDOW_STYLE(BS_OWNERDRAW as u32), 378, 470, 110, 28, ID_OPEN_BTN);
+            make_control(hwnd, w!("BUTTON"), "<<", WINDOW_STYLE(BS_PUSHBUTTON as u32), 144, 470, 60, 28, ID_PREV);
+            let play_btn = make_control(hwnd, w!("BUTTON"), "Play", WINDOW_STYLE(BS_PUSHBUTTON as u32), 212, 470, 90, 28, ID_PLAY);
+            make_control(hwnd, w!("BUTTON"), ">>", WINDOW_STYLE(BS_PUSHBUTTON as u32), 310, 470, 60, 28, ID_NEXT);
+            make_control(hwnd, w!("BUTTON"), "Open / Play", WINDOW_STYLE(BS_PUSHBUTTON as u32), 378, 470, 110, 28, ID_OPEN_BTN);
             let seek = make_control(hwnd, w!("msctls_trackbar32"), "", WINDOW_STYLE(TBS_HORZ as u32), 144, 510, 440, 28, ID_SEEK);
             let _ = send_msg(seek, TBM_SETRANGE, WPARAM(1), LPARAM((1000 << 16) as isize));
             // Click lands under the cursor (no stock page-step).
@@ -1134,9 +1611,9 @@ unsafe extern "system" fn wndproc(
             let _ = send_msg(volume, TBM_SETRANGE, WPARAM(1), LPARAM((100 << 16) as isize));
             let _ = send_msg(volume, TBM_SETPOS, WPARAM(1), LPARAM(80));
             let _ = SetWindowSubclass(volume, Some(slider_subclass), 3, 100 | (1 << 16));
+            let settings = load_settings();
             let status_label = make_control(hwnd, w!("STATIC"), "Ready.", WINDOW_STYLE::default(), 296, 550, 392, 40, ID_STATUS);
 
-            win_theme::apply(hwnd, settings.theme);
             log::log("wm_create: controls created");
             let session = dpapi::load();
             log::log(if session.is_some() {
@@ -1174,6 +1651,7 @@ unsafe extern "system" fn wndproc(
                 session,
                 player,
                 play_gen: 0,
+                play_gen_shared: Arc::new(AtomicU64::new(0)),
                 settings,
                 ram_cache: Arc::new(Mutex::new(RamCache::new(settings.cache_limit.bytes()))),
                 cache_epoch: Arc::new(AtomicU64::new(0)),
@@ -1187,6 +1665,13 @@ unsafe extern "system" fn wndproc(
                 thumb_order: VecDeque::new(),
                 thumb_pending: HashSet::new(),
                 thumb_failed: HashSet::new(),
+                prefetched: None,
+                prefetch_in_flight: None,
+                prefetch_scheduled_gen: 0,
+                downloading: HashSet::new(),
+                attempts: crate::route::Attempts::new(),
+                source_kind: None,
+                awaiting_stem: None,
             };
             app.refresh_account();
             // Extract embedded yt-dlp once in the background (or pick
@@ -1201,15 +1686,6 @@ unsafe extern "system" fn wndproc(
             log::log("wm_create: done");
             LRESULT(0)
         }
-        WM_ERASEBKGND => match win_theme::erase_background(hwnd, wparam) {
-            Some(result) => result,
-            None => DefWindowProcW(hwnd, msg, wparam, lparam),
-        },
-        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORBTN
-        | WM_CTLCOLORDLG | WM_CTLCOLORSCROLLBAR => match win_theme::ctl_color(msg, wparam) {
-            Some(result) => result,
-            None => DefWindowProcW(hwnd, msg, wparam, lparam),
-        },
         WM_SIZE => {
             APP.with(|a| {
                 if let Ok(guard) = a.try_borrow() {
@@ -1240,13 +1716,7 @@ unsafe extern "system" fn wndproc(
             let code = ((wparam.0 >> 16) & 0xffff) as u32;
             if id == ID_LOGIN_BTN {
                 // Creates/shows a window: never while APP is borrowed.
-                let theme = APP.with(|a| {
-                    a.try_borrow()
-                        .ok()
-                        .and_then(|g| g.as_ref().map(|app| app.settings.theme))
-                        .unwrap_or_default()
-                });
-                open_login_dialog(hwnd, theme);
+                open_login_dialog(hwnd);
                 return LRESULT(0);
             }
             if id == ID_SETTING_BTN {
@@ -1365,9 +1835,7 @@ unsafe extern "system" fn wndproc(
                 });
                 return LRESULT(1);
             }
-            // Every other owner-drawn control is a push button.
-            win_theme::draw_button(dis);
-            LRESULT(1)
+            LRESULT(0)
         }
         WM_UI_MSG => {
             let msg = *Box::from_raw(lparam.0 as *mut UiMsg);
@@ -1390,6 +1858,12 @@ unsafe extern "system" fn wndproc(
                         app.show_items(items, &heading);
                     }
                     UiMsg::StreamReady { gen, url, stem } => app.on_stream_ready(gen, url, stem),
+                    UiMsg::LocalReady { gen, stem, source } => {
+                        app.on_local_ready(gen, stem, source)
+                    }
+                    UiMsg::DirectFailed { gen, stem, message } => {
+                        app.on_direct_failed(gen, stem, message)
+                    }
                     UiMsg::ThumbReady { url, bytes } => app.on_thumb_ready(url, bytes),
                     UiMsg::ThumbFailed { url } => {
                         app.thumb_pending.remove(&url);
@@ -1401,6 +1875,9 @@ unsafe extern "system" fn wndproc(
                             app.set_art_bitmap(bmp);
                         }
                     }
+                    UiMsg::PrefetchTick { gen } => app.on_prefetch_tick(gen),
+                    UiMsg::PrefetchReady { gen, stem } => app.on_prefetch_ready(gen, stem),
+                    UiMsg::PrefetchFailed { stem, message } => app.on_prefetch_failed(stem, message),
                     UiMsg::StreamError { gen, message } => {
                         if gen == app.play_gen {
                             app.status(&message);
@@ -1454,12 +1931,18 @@ unsafe extern "system" fn wndproc(
             LRESULT(0)
         }
         WM_PLAYER_ERROR => {
+            // wparam = MF_MEDIA_ENGINE_ERR code, lparam = HRESULT.
+            log::log(&format!(
+                "media foundation error: code={} hresult={:#010x}",
+                wparam.0, lparam.0 as u32
+            ));
             APP.with(|a| {
-                if let Ok(guard) = a.try_borrow() {
-                    if let Some(app) = guard.as_ref() {
-                        app.status("Media Foundation error while playing the stream.");
-                    }
-                }
+                let Ok(mut guard) = a.try_borrow_mut() else {
+                    let _ = PostMessageW(Some(hwnd), WM_PLAYER_ERROR, wparam, lparam);
+                    return;
+                };
+                let Some(app) = guard.as_mut() else { return };
+                app.on_player_error();
             });
             LRESULT(0)
         }

@@ -34,9 +34,6 @@ live on real hardware along the way.
 
 Everything lives behind the **Settings** button:
 
-- **Theme** (Light / Dark): simple manual toggle for the main
-  window, Settings, and QR Login dialog (the QR code itself stays
-  black on white so it scans reliably). Applies immediately.
 - **Quality** (Low / Medium / High): stream quality, applies to the
   next song loaded.
 - **Cache** (Storage / RAM): where played songs are cached,
@@ -54,6 +51,32 @@ Everything lives behind the **Settings** button:
 Settings are saved immediately to
 `%APPDATA%\lightMusic\config.txt`.
 
+Songs are fetched directly from YouTube's InnerTube player
+endpoint (one HTTPS request, no helper process): the song is
+downloaded into the cache first and played from the local copy,
+because Media Foundation refuses those stream URLs as a remote
+source. The direct path asks the VISIONOS InnerTube client
+first — the same client yt-dlp uses when no JavaScript runtime
+is available, whose plain audio URLs need no PO token — then
+IOS, then ANDROID_VR (those two can answer 403 depending on
+the IP, because their URLs expect a PO token). Each client's
+download tries a few request variants (the issuing client's
+User-Agent, range header vs range query parameter).
+The embedded yt-dlp is an automatic fallback (its stream is
+played remotely, as before), and a Media Foundation error
+retries once through the other path. At most one yt-dlp process
+ever runs at a time in the whole app, and prefetching never
+uses yt-dlp at all. The yt-dlp fallback is also hard-capped at
+about 20% of total CPU through a Windows Job Object, because
+low priority alone still let it burn a full core on a 2-core
+laptop and stutter a game; a song that needs the fallback may
+therefore start a little slower. Background work (downloads,
+thumbnails, the yt-dlp fallback) runs at low priority, and the
+next song is
+prefetched into the cache while the current one plays, so song
+changes are instant and do not stutter a game running
+alongside.
+
 Note: this app is deliberately simple — plays here are NOT recorded
 in Google History/Recap. Login is only used to read your account
 playlists.
@@ -68,7 +91,9 @@ The login cookie is stored DPAPI-encrypted per user in
 
 lightMusic embeds the official yt-dlp 2026.12.12
 (SHA256 `4ecf269cf8d492df9a1e5c8b52658a2b531bb18cb7739045229707fa3d8c76b6`)
-to resolve each song's m4a/AAC stream; it exits right after. That is
+as a fallback stream resolver; it only runs when the direct
+InnerTube download fails (or Media Foundation refuses the local
+copy), and exits right after. That is
 why `lightMusic.exe` is about 26 MB instead of 2.5 MB — RAM use is
 unchanged.
 
@@ -108,7 +133,7 @@ release profile uses thin LTO + strip. The GitHub Actions workflow in
 dependency caching and uploads it as an artifact.
 
 Logic unit tests (InnerTube parsing, Login Sync seal/open, SAPISIDHASH,
-payload, cache, settings, theme): `cargo test` on any host.
+payload, cache, settings): `cargo test` on any host.
 
 ## License
 
