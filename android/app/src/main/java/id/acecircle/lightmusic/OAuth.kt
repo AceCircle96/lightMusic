@@ -71,7 +71,7 @@ object OAuth {
                 "client_id" to CLIENT_ID,
                 "client_secret" to CLIENT_SECRET,
                 "device_code" to deviceCode,
-                "grant_type" to "http://oauth.net/grant_type/device/1.0",
+                "grant_type" to "urn:ietf:params:oauth:grant-type:device_code",
             )
         )
         val error = v.optString("error")
