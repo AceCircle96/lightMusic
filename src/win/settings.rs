@@ -1,5 +1,6 @@
-//! Plain modal Settings dialog: Quality, Cache (Storage/RAM),
-//! Cache limit, Clear cache, Close. All settings live here, not
+//! Plain modal Settings dialog: Theme (Light/Dark), Quality,
+//! Cache (Storage/RAM), Cache limit, Clear cache, Close. All
+//! settings live here, not
 //! on the main window (Ariq's request).
 //!
 //! Reentrancy care (the RefCell crash lesson): the dialog keeps its
@@ -12,11 +13,16 @@
 
 use crate::cache::{CacheLimit, CacheMode, Settings};
 use crate::quality::Quality;
+use crate::theme::Theme;
+
 use std::cell::RefCell;
+
+use super::theme as win_theme;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{GetStockObject, DEFAULT_GUI_FONT, HFONT, COLOR_WINDOW};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::DRAWITEMSTRUCT;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -30,6 +36,7 @@ const ID_CACHE_LIMIT: i32 = 203;
 const ID_CLEAR: i32 = 204;
 const ID_CLOSE: i32 = 205;
 const ID_RESULT: i32 = 206;
+const ID_THEME: i32 = 207;
 const CBS_DROPDOWNLIST: u32 = 0x0003;
 const CB_ADDSTRING: u32 = 0x0143;
 const CB_SETCURSEL: u32 = 0x014E;
@@ -148,7 +155,7 @@ unsafe extern "system" fn dlg_wndproc(
                         }
                     });
                 }
-                ID_QUALITY | ID_CACHE_MODE | ID_CACHE_LIMIT if code == CBN_SELCHANGE => {
+                ID_THEME | ID_QUALITY | ID_CACHE_MODE | ID_CACHE_LIMIT if code == CBN_SELCHANGE => {
                     let sel = send_msg(
                         GetDlgItem(Some(hwnd), id).unwrap_or_default(),
                         CB_GETCURSEL,
@@ -161,6 +168,10 @@ unsafe extern "system" fn dlg_wndproc(
                             if let Ok(mut guard) = d.try_borrow_mut() {
                                 if let Some(state) = guard.as_mut() {
                                     match id {
+                                        ID_THEME => {
+                                            state.settings.theme =
+                                                Theme::from_index(sel as usize)
+                                        }
                                         ID_QUALITY => {
                                             state.settings.quality =
                                                 Quality::from_index(sel as usize)
@@ -180,10 +191,27 @@ unsafe extern "system" fn dlg_wndproc(
                             }
                         });
                     }
+                    if id == ID_THEME && sel >= 0 {
+                        win_theme::apply(hwnd, Theme::from_index(sel as usize));
+                    }
                 }
                 _ => {}
             }
             LRESULT(0)
+        }
+        WM_ERASEBKGND => match win_theme::erase_background(hwnd, wparam) {
+            Some(result) => result,
+            None => DefWindowProcW(hwnd, msg, wparam, lparam),
+        },
+        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORBTN
+        | WM_CTLCOLORDLG | WM_CTLCOLORSCROLLBAR => match win_theme::ctl_color(msg, wparam) {
+            Some(result) => result,
+            None => DefWindowProcW(hwnd, msg, wparam, lparam),
+        },
+        WM_DRAWITEM => {
+            let dis = &*(lparam.0 as *const DRAWITEMSTRUCT);
+            win_theme::draw_button(dis);
+            LRESULT(1)
         }
         WM_CLEAR_RESULT => {
             let text = *Box::from_raw(lparam.0 as *mut String);
@@ -231,7 +259,7 @@ pub fn open_settings_dialog(parent: HWND, settings: Settings) {
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             360,
-            300,
+            336,
             Some(parent),
             None,
             Some(hinstance.into()),
@@ -239,22 +267,24 @@ pub fn open_settings_dialog(parent: HWND, settings: Settings) {
         );
         let Ok(hwnd) = hwnd else { return };
 
-        make_control(hwnd, w!("STATIC"), "Quality:", WINDOW_STYLE::default(), 16, 20, 110, 20, 210);
-        combo(hwnd, 136, 16, ID_QUALITY, &["Low", "Medium", "High"], settings.quality.index());
-        make_control(hwnd, w!("STATIC"), "Cache:", WINDOW_STYLE::default(), 16, 56, 110, 20, 211);
-        combo(
-            hwnd,
-            136,
-            52,
-            ID_CACHE_MODE,
-            &["Storage", "RAM"],
-            settings.cache_mode.index(),
-        );
-        make_control(hwnd, w!("STATIC"), "Cache limit:", WINDOW_STYLE::default(), 16, 92, 110, 20, 212);
+        make_control(hwnd, w!("STATIC"), "Theme:", WINDOW_STYLE::default(), 16, 20, 110, 20, 213);
+        combo(hwnd, 136, 16, ID_THEME, &["Light", "Dark"], settings.theme.index());
+        make_control(hwnd, w!("STATIC"), "Quality:", WINDOW_STYLE::default(), 16, 56, 110, 20, 210);
+        combo(hwnd, 136, 52, ID_QUALITY, &["Low", "Medium", "High"], settings.quality.index());
+        make_control(hwnd, w!("STATIC"), "Cache:", WINDOW_STYLE::default(), 16, 92, 110, 20, 211);
         combo(
             hwnd,
             136,
             88,
+            ID_CACHE_MODE,
+            &["Storage", "RAM"],
+            settings.cache_mode.index(),
+        );
+        make_control(hwnd, w!("STATIC"), "Cache limit:", WINDOW_STYLE::default(), 16, 128, 110, 20, 212);
+        combo(
+            hwnd,
+            136,
+            124,
             ID_CACHE_LIMIT,
             &["500 MB", "1 GB", "2 GB", "5 GB"],
             settings.cache_limit.index(),
@@ -263,21 +293,21 @@ pub fn open_settings_dialog(parent: HWND, settings: Settings) {
             hwnd,
             w!("BUTTON"),
             "Clear cache",
-            WINDOW_STYLE(BS_PUSHBUTTON as u32),
+            WINDOW_STYLE(BS_OWNERDRAW as u32),
             16,
-            132,
+            168,
             150,
             28,
             ID_CLEAR,
         );
-        let result_label = make_control(hwnd, w!("STATIC"), "", WINDOW_STYLE::default(), 16, 168, 320, 40, ID_RESULT);
+        let result_label = make_control(hwnd, w!("STATIC"), "", WINDOW_STYLE::default(), 16, 204, 320, 40, ID_RESULT);
         make_control(
             hwnd,
             w!("BUTTON"),
             "Close",
-            WINDOW_STYLE(BS_PUSHBUTTON as u32),
+            WINDOW_STYLE(BS_OWNERDRAW as u32),
             236,
-            216,
+            252,
             100,
             28,
             ID_CLOSE,
@@ -290,6 +320,7 @@ pub fn open_settings_dialog(parent: HWND, settings: Settings) {
                 result_label,
             })
         });
+        win_theme::apply(hwnd, settings.theme);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = EnableWindow(parent, false);
         let mut msg = MSG::default();

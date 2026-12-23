@@ -6,6 +6,7 @@ pub mod model;
 pub mod net;
 pub mod quality;
 pub mod slider;
+pub mod theme;
 
 #[cfg(windows)]
 pub mod win;
