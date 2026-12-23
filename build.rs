@@ -1,8 +1,11 @@
 //! Embed the application manifest (visual styles / comctl32 v6 +
-//! PerMonitorV2 DPI) so the plain Win32 controls look modern.
+//! PerMonitorV2 DPI) and the app icon, so the plain Win32 controls
+//! look modern and Explorer/taskbar show the logo.
 //! Works with MSVC (rc.exe, GitHub Actions) and mingw (windres, local
-//! cross-compile). If neither tool exists the build still succeeds,
-//! just without the manifest.
+//! cross-compile). A missing/failing resource compiler FAILS the
+//! build: v1.0.1 shipped from Actions with no icon at all because
+//! rc.exe is not on PATH there (it lives in the Windows SDK bin
+//! folder) and the old code only warned and carried on.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -66,7 +69,7 @@ fn base64_decode(text: &str) -> Option<Vec<u8>> {
 }
 
 /// Assemble a .ico from the base64 PNG assets; None if any asset
-/// is missing/corrupt (build then continues without an icon).
+/// is missing/corrupt (the caller then fails the build).
 fn build_ico() -> Option<Vec<u8>> {
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").ok()?);
     let mut pngs: Vec<(u32, Vec<u8>)> = Vec::new();
@@ -113,32 +116,42 @@ fn main() {
     let manifest = out.join("app.manifest");
     let rc = out.join("app.rc");
     std::fs::write(&manifest, MANIFEST).unwrap();
+    // One .rc for both compilers. The syntax is the common subset:
+    // `1 24 "app.manifest"` is CREATEPROCESS_MANIFEST_RESOURCE_ID (1)
+    // with RT_MANIFEST (24), and `1 ICON "app.ico"` is the icon group
+    // Explorer picks. File names are relative and the compiler runs
+    // with current_dir = OUT_DIR, where app.manifest/app.ico live,
+    // so no absolute paths (with spaces/backslashes) enter the .rc.
     let mut rc_text = String::from("1 24 \"app.manifest\"\n");
     match build_ico() {
         Some(ico) => {
             std::fs::write(out.join("app.ico"), ico).unwrap();
             rc_text.push_str("1 ICON \"app.ico\"\n");
         }
-        None => {
-            println!("cargo:warning=icon assets missing/corrupt, icon tidak tertanam");
-        }
+        None => panic!("icon assets missing/corrupt; refusing to build without an icon"),
     }
     std::fs::write(&rc, rc_text).unwrap();
 
     let target = std::env::var("TARGET").unwrap_or_default();
-    if target.contains("msvc") {
+    let res = if target.contains("msvc") {
         let res = out.join("app.res");
-        let ok = Command::new("rc")
-            .args(["/nologo", &format!("/fo{}", res.display()), &rc.display().to_string()])
-            .current_dir(&out)
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if ok {
-            println!("cargo:rustc-link-arg={}", res.display());
-        } else {
-            println!("cargo:warning=rc.exe tidak ditemukan, manifest tidak tertanam");
-        }
+        let rc_exe = find_rc_exe(&target).unwrap_or_else(|| {
+            panic!(
+                "rc.exe not found (checked $RC, PATH, WindowsSdkDir and \
+                 Windows Kits SDK bin folders); refusing to build \
+                 without icon/manifest resources"
+            )
+        });
+        run_resource_compiler(
+            &rc_exe,
+            &[
+                "/nologo".to_string(),
+                format!("/fo{}", res.display()),
+                rc.display().to_string(),
+            ],
+            &out,
+        );
+        res
     } else {
         // mingw / gnu
         let res = out.join("app_res.o");
@@ -147,22 +160,105 @@ fn main() {
         } else {
             "windres"
         };
-        let ok = Command::new(windres)
-            .args([
-                rc.to_str().unwrap(),
-                "-O",
-                "coff",
-                "-o",
-                res.to_str().unwrap(),
-            ])
-            .current_dir(&out)
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if ok {
-            println!("cargo:rustc-link-arg={}", res.display());
-        } else {
-            println!("cargo:warning=windres tidak ditemukan, manifest tidak tertanam");
+        run_resource_compiler(
+            &PathBuf::from(windres),
+            &[
+                rc.to_str().unwrap().to_string(),
+                "-O".to_string(),
+                "coff".to_string(),
+                "-o".to_string(),
+                res.to_str().unwrap().to_string(),
+            ],
+            &out,
+        );
+        res
+    };
+    if !res.is_file() {
+        panic!("resource compiler produced no {}", res.display());
+    }
+    println!("cargo:rustc-link-arg={}", res.display());
+}
+
+/// Run rc.exe/windres; any spawn failure or nonzero exit fails the
+/// build with the compiler's own output, never a silent skip.
+fn run_resource_compiler(tool: &PathBuf, args: &[String], cwd: &PathBuf) {
+    let output = Command::new(tool)
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .unwrap_or_else(|e| panic!("failed to run {}: {e}", tool.display()));
+    if !output.status.success() {
+        panic!(
+            "{} failed ({}):\n{}{}",
+            tool.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+/// Locate the Windows SDK resource compiler. On GitHub Actions
+/// (windows-latest, MSVC Rust) rc.exe is NOT on PATH: it lives in
+/// `C:\Program Files (x86)\Windows Kits\10\bin\<version>\x64\rc.exe`,
+/// which is why the v1.0.1 release exe lost its icon/manifest.
+/// Search, in order: $RC, PATH, $WindowsSdkDir, then the standard
+/// Windows Kits install folders (newest SDK version first).
+fn find_rc_exe(target: &str) -> Option<PathBuf> {
+    let arch = if target.contains("aarch64") {
+        "arm64"
+    } else if target.contains("i686") || target.contains("i586") {
+        "x86"
+    } else {
+        "x64"
+    };
+    if let Ok(rc) = std::env::var("RC") {
+        let p = PathBuf::from(rc);
+        if p.is_file() {
+            return Some(p);
         }
     }
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let p = dir.join("rc.exe");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    let mut sdk_roots: Vec<PathBuf> = Vec::new();
+    if let Ok(dir) = std::env::var("WindowsSdkDir") {
+        sdk_roots.push(PathBuf::from(dir));
+    }
+    for var in ["ProgramFiles(x86)", "ProgramFiles"] {
+        if let Ok(dir) = std::env::var(var) {
+            let kits = PathBuf::from(dir).join("Windows Kits");
+            sdk_roots.push(kits.join("10"));
+            sdk_roots.push(kits.join("8.1"));
+        }
+    }
+    for root in sdk_roots {
+        // <sdk>\bin\<version>\<arch>\rc.exe, newest version first.
+        let bin = root.join("bin");
+        if let Ok(entries) = std::fs::read_dir(&bin) {
+            let mut versions: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            versions.sort();
+            for version in versions.iter().rev() {
+                let p = version.join(arch).join("rc.exe");
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+        // Older SDK layout: <sdk>\bin\<arch>\rc.exe.
+        let p = bin.join(arch).join("rc.exe");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
 }

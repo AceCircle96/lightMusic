@@ -147,7 +147,11 @@ on any host.
 The app icon (Ariq's lightning/audio-bars logo, black on a
 white rounded tile) is stored as text in `assets/icon-*.png.b64`;
 `build.rs` assembles the multi-size `.ico` resource from it, so
-no binary icon file lives in the repo.
+no binary icon file lives in the repo. `build.rs` locates the
+resource compiler itself (`rc.exe` in the Windows SDK bin folder
+for MSVC, `windres` for mingw) and fails the build if the
+icon/manifest resources cannot be embedded — after building,
+`scripts/check-resources.py dist/lightMusic.exe` verifies them.
 
 ## License
 
