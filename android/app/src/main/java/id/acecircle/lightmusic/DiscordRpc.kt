@@ -57,6 +57,15 @@ object DiscordRpc {
 
     fun isLoggedIn(context: Context): Boolean = loadTokens(context) != null
 
+    fun lastStatus(context: Context): String =
+        context.getSharedPreferences("discord", Context.MODE_PRIVATE)
+            .getString("last_status", "") ?: ""
+
+    private fun noteStatus(context: Context, message: String) {
+        context.getSharedPreferences("discord", Context.MODE_PRIVATE).edit()
+            .putString("last_status", message).apply()
+    }
+
     // ------------------------------------------------------------ OAuth
 
     fun startLogin(context: Context) {
@@ -94,9 +103,16 @@ object DiscordRpc {
         val state = uri.getQueryParameter("state")
         val verifier = prefs.getString("verifier", null)
         if (code == null || verifier == null || state != prefs.getString("state", null)) {
-            onResult(false, "Discord login cancelled or invalid.")
+            val why = when {
+                code == null -> "no code in redirect"
+                verifier == null -> "login was not started from this app"
+                else -> "state mismatch"
+            }
+            noteStatus(context, "Redirect received but $why.")
+            onResult(false, "Discord login cancelled or invalid ($why).")
             return true
         }
+        noteStatus(context, "Redirect received, exchanging code...")
         Thread {
             try {
                 val tokens = requestTokens(
@@ -108,9 +124,11 @@ object DiscordRpc {
                     )
                 )
                 saveTokens(context, tokens)
+                noteStatus(context, "Connected.")
                 onResult(true, "Discord connected. Rich Presence is on.")
                 onPlaybackChanged()
             } catch (e: Exception) {
+                noteStatus(context, "Token exchange failed: ${e.message}")
                 onResult(false, "Discord login failed: ${e.message}")
             }
         }.apply { isDaemon = true }.start()
@@ -428,6 +446,9 @@ object DiscordRpc {
                 ready = false
                 out = null
                 if (closed) return
+                appContext?.let {
+                    noteStatus(it, "Gateway closed ($closeCode), reconnecting...")
+                }
                 if (closeCode in setOf(4010, 4011, 4012, 4013, 4014)) return
                 if (closeCode == 4004) {
                     if (refreshedAfterAuthFail) return
@@ -558,6 +579,7 @@ object DiscordRpc {
                         payload.optString("t") == "RESUMED"
                     ) {
                         ready = true
+                        appContext?.let { noteStatus(it, "Connected, presence sent.") }
                         sendPresence()
                     }
                 }
