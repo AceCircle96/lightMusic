@@ -677,6 +677,10 @@ class MainActivity : Activity(), PlayerController.Listener {
             }
         }
         layout.addView(discordButton)
+        val discordStatus = DiscordRpc.lastStatus(this)
+        if (discordStatus.isNotEmpty()) {
+            layout.addView(label("Discord: $discordStatus", 13f, muted))
+        }
 
         AlertDialog.Builder(this)
             .setTitle("Settings")
