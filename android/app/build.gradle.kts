@@ -14,8 +14,8 @@ android {
         // so one universal APK runs on every ABI.
         minSdk = 24
         targetSdk = 34
-        versionCode = 12
-        versionName = "0.1.11"
+        versionCode = 13
+        versionName = "0.1.12"
     }
 
     buildTypes {

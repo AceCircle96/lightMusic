@@ -42,7 +42,7 @@ import javax.net.ssl.SSLSocketFactory
  */
 object DiscordRpc {
     // Same Discord application as the Windows build ("lightMusic").
-    private const val CLIENT_ID = "1585238912559878238"
+    private const val CLIENT_ID = "1585466568412893286"
     private const val REDIRECT_URI = "lightmusic://discord-auth"
     private const val SCOPES = "openid sdk.social_layer_presence"
     private const val GATEWAY_HOST = "gateway.discord.gg"
