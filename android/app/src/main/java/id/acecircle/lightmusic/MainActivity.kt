@@ -78,7 +78,6 @@ class MainActivity : Activity(), PlayerController.Listener {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        DiscordRpc.init(this)
         installCrashLogger()
         settings = Settings(this)
         session = SessionStore.load(this)
@@ -98,7 +97,6 @@ class MainActivity : Activity(), PlayerController.Listener {
         PlayerController.listener = this
         onStateChanged()
         handler.post(tick)
-        handleDiscordRedirect(intent)
     }
 
     @Deprecated("Deprecated in Java")
@@ -118,16 +116,6 @@ class MainActivity : Activity(), PlayerController.Listener {
         super.onDestroy()
     }
 
-    override fun onNewIntent(intent: android.content.Intent) {
-        super.onNewIntent(intent)
-        handleDiscordRedirect(intent)
-    }
-
-    private fun handleDiscordRedirect(intent: android.content.Intent?) {
-        DiscordRpc.handleRedirect(this, intent?.data) { ok, message ->
-            handler.post { status(message) }
-        }
-    }
 
     private fun installCrashLogger() {
         val previous = Thread.getDefaultUncaughtExceptionHandler()
@@ -662,26 +650,6 @@ class MainActivity : Activity(), PlayerController.Listener {
         layout.addView(themeSpinner)
         val cache = CacheStore(File(filesDir, "cache"))
         layout.addView(label("Cache size: ${cache.totalBytes() / (1024 * 1024)} MB", 13f, muted))
-        val discordButton = button(
-            if (DiscordRpc.isLoggedIn(this)) {
-                "Discord Rich Presence: On (tap to disconnect)"
-            } else {
-                "Connect Discord Rich Presence"
-            }
-        ) {
-            if (DiscordRpc.isLoggedIn(this)) {
-                DiscordRpc.logout(this)
-                status("Discord disconnected.")
-            } else {
-                DiscordRpc.startLogin(this)
-            }
-        }
-        layout.addView(discordButton)
-        val discordStatus = DiscordRpc.lastStatus(this)
-        if (discordStatus.isNotEmpty()) {
-            layout.addView(label("Discord: $discordStatus", 13f, muted))
-        }
-
         AlertDialog.Builder(this)
             .setTitle("Settings")
             .setView(layout)
