@@ -555,6 +555,15 @@ class MainActivity : Activity(), PlayerController.Listener {
 
     // ------------------------------------------------------------ dialogs
 
+    private fun styleDialog(dialog: AlertDialog) {
+        dialog.window?.setBackgroundDrawable(
+            android.graphics.drawable.ColorDrawable(surface)
+        )
+        val titleId = resources.getIdentifier("alertTitle", "id", "android")
+        dialog.findViewById<TextView>(titleId)?.setTextColor(fg)
+        dialog.findViewById<TextView>(android.R.id.message)?.setTextColor(fg)
+    }
+
     private fun showLyrics() {
         val song = PlayerController.currentSong
             ?: (items.getOrNull(selectedIndex) as? ListItem.SongItem)?.song
@@ -574,6 +583,7 @@ class MainActivity : Activity(), PlayerController.Listener {
             .setView(scroll)
             .setPositiveButton("Close", null)
             .show()
+            .also { styleDialog(it) }
         val currentSession = session
         Thread {
             val text = try {
