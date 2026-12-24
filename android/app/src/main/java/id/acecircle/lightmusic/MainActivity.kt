@@ -710,6 +710,7 @@ class MainActivity : Activity(), PlayerController.Listener {
                 if (themeChanged) recreate()
             }
             .show()
+            .also { styleDialog(it) }
     }
 
     private fun showQrLogin() {
