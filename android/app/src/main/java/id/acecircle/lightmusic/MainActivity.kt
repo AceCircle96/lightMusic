@@ -409,14 +409,15 @@ class MainActivity : Activity(), PlayerController.Listener {
             into.setImageBitmap(it)
             return
         }
-        into.tag = url
+        // Do not touch into.tag: list rows use it to find the cover.
+        into.contentDescription = url
         thumbExecutor.execute {
             val bytes = Net.fetchBytes(url) ?: return@execute
             val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
                 ?: return@execute
             thumbCache.put(url, bitmap)
             handler.post {
-                if (into.tag == url) into.setImageBitmap(bitmap)
+                if (into.contentDescription == url) into.setImageBitmap(bitmap)
             }
         }
     }
