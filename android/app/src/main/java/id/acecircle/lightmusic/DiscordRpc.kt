@@ -99,6 +99,13 @@ object DiscordRpc {
         }
         init(context)
         val prefs = context.getSharedPreferences("discord", Context.MODE_PRIVATE)
+        val error = uri.getQueryParameter("error")
+        val errorDesc = uri.getQueryParameter("error_description")
+        if (error != null) {
+            noteStatus(context, "Discord refused: $error ${errorDesc ?: ""}".trim())
+            onResult(false, "Discord refused login: $error")
+            return true
+        }
         val code = uri.getQueryParameter("code")
         val state = uri.getQueryParameter("state")
         val verifier = prefs.getString("verifier", null)
