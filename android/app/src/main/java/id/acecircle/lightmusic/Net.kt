@@ -192,6 +192,24 @@ object Net {
             .put("racyCheckOk", true)
     }
 
+    // visitorData for the direct player path ONLY, fetched fresh
+    // from the homepage like yt-dlp, cached 30 minutes. Reusing
+    // the WEB_REMIX vd here got googlevideo 403s on Windows;
+    // a download 403 forces one fresh-vd retry (see below).
+    private var playerVd: String? = null
+    private var playerVdAt: Long = 0
+
+    private fun playerVisitorData(forceFresh: Boolean): String? {
+        val now = System.currentTimeMillis()
+        if (!forceFresh && playerVd != null && now - playerVdAt < 30 * 60 * 1000) {
+            return playerVd
+        }
+        val fresh = fetchVisitorDataFromHomepage() ?: return playerVd
+        playerVd = fresh
+        playerVdAt = now
+        return fresh
+    }
+
     private fun fetchVisitorDataFromHomepage(): String? {
         val bytes = fetchBytes("https://www.youtube.com/", 4 * 1024 * 1024) ?: return null
         val html = String(bytes, Charsets.UTF_8)
@@ -234,18 +252,23 @@ object Net {
         }
     }
 
-    private fun resolveStream(client: PlayerClient, videoId: String, quality: Quality): String {
+    private fun resolveStream(
+        client: PlayerClient,
+        videoId: String,
+        quality: Quality,
+        vd: String?,
+    ): String {
         val headers = mutableMapOf(
             "Content-Type" to "application/json",
             "User-Agent" to client.userAgent,
             "X-YouTube-Client-Name" to client.clientId,
             "X-YouTube-Client-Version" to client.version,
+            "Origin" to "https://www.youtube.com",
         )
-        visitorData?.let { headers["X-Goog-Visitor-Id"] = it }
+        vd?.let { headers["X-Goog-Visitor-Id"] = it }
         val url =
             "https://www.youtube.com/youtubei/v1/player?prettyPrint=false&key=${client.apiKey}"
         val response = postJson(url, playerBody(client, videoId), headers)
-        InnerTube.extractVisitorData(response)?.let { visitorData = it }
         return pickStreamUrl(response, quality)
     }
 
@@ -357,25 +380,36 @@ object Net {
             cache.touch(it)
             return it
         }
-        if (visitorData == null) visitorData = fetchVisitorDataFromHomepage()
         var lastError: Exception? = null
-        for (client in clients) {
-            try {
-                val url = resolveStream(client, videoId, quality)
-                val part = cache.partFileFor(videoId, quality)
-                downloadWithVariants(url, client.userAgent, part, stillWanted)
-                val target = cache.fileFor(videoId, quality)
-                if (target.exists()) target.delete()
-                if (!part.renameTo(target)) {
-                    part.copyTo(target, overwrite = true)
-                    part.delete()
+        for (round in 0..1) {
+            val vd = playerVisitorData(forceFresh = round == 1)
+            val roundClients = if (round == 0) clients else clients
+            for ((index, client) in roundClients.withIndex()) {
+                try {
+                    val url = resolveStream(client, videoId, quality, vd)
+                    val part = cache.partFileFor(videoId, quality)
+                    downloadWithVariants(url, client.userAgent, part, stillWanted)
+                    val target = cache.fileFor(videoId, quality)
+                    if (target.exists()) target.delete()
+                    if (!part.renameTo(target)) {
+                        part.copyTo(target, overwrite = true)
+                        part.delete()
+                    }
+                    cache.touch(target)
+                    return target
+                } catch (e: Exception) {
+                    if (!stillWanted()) throw e
+                    lastError = e
+                    // VISIONOS 403 in round 0: retry once with a
+                    // brand-new visitorData before other clients.
+                    if (round == 0 && index == 0 &&
+                        (e.message?.contains("403") == true)
+                    ) {
+                        break
+                    }
                 }
-                cache.touch(target)
-                return target
-            } catch (e: Exception) {
-                if (!stillWanted()) throw e
-                lastError = e
             }
+            if (round == 0 && lastError?.message?.contains("403") != true) break
         }
         throw lastError ?: Exception("could not resolve stream")
     }
