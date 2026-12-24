@@ -90,6 +90,7 @@ object PlayerController {
         isPlaying = playing
         isLoading = loading
         listener?.onStateChanged()
+        DiscordRpc.onPlaybackChanged()
     }
 
     internal fun status(message: String) {
@@ -122,6 +123,7 @@ class PlaybackService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        DiscordRpc.init(this)
         PlayerController.service = this
         settings = Settings(this)
         cache = CacheStore(File(filesDir, "cache"))
