@@ -372,6 +372,14 @@ class PlaybackService : Service() {
     private fun requestAudioFocus() {
         val am = audioManager ?: return
         if (Build.VERSION.SDK_INT >= 26) {
+            // Reuse one request: building a new one each time makes
+            // Android report AUDIOFOCUS_LOSS to the previous listener,
+            // which paused playback right after resume.
+            val existing = focusRequest
+            if (existing != null) {
+                am.requestAudioFocus(existing)
+                return
+            }
             val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
                 .setAudioAttributes(
                     AudioAttributes.Builder()

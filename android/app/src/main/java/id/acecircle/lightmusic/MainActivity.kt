@@ -146,6 +146,13 @@ class MainActivity : Activity(), PlayerController.Listener {
 
     private val tick = object : Runnable {
         override fun run() {
+            if (::playButton.isInitialized) {
+                playButton.text = when {
+                    PlayerController.isLoading -> "Loading..."
+                    PlayerController.isPlaying -> "Pause"
+                    else -> "Play"
+                }
+            }
             if (!seeking) {
                 val duration = PlayerController.durationMs()
                 val position = PlayerController.positionMs()
@@ -513,7 +520,13 @@ class MainActivity : Activity(), PlayerController.Listener {
                 PlayerController.playQueue(this, songs, index)
             }
             is ListItem.PlaylistItem -> openPlaylist(item.playlist)
-            null -> status("Select a song or playlist first.")
+            null -> {
+                if (PlayerController.currentSong != null) {
+                    PlayerController.toggle(this)
+                } else {
+                    status("Select a song or playlist first.")
+                }
+            }
         }
     }
 
