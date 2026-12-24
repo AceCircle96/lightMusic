@@ -54,8 +54,11 @@ object PlayerController {
         queue = songs
         queueIndex = index.coerceIn(0, maxOf(0, songs.size - 1))
         ensureService(context)
-        service?.playCurrent()
+        val svc = service
+        if (svc != null) svc.playCurrent() else pendingPlay = true
     }
+
+    internal var pendingPlay: Boolean = false
 
     fun toggle(context: Context) {
         ensureService(context)
@@ -136,6 +139,10 @@ class PlaybackService : Service() {
             isActive = true
         }
         startForeground(NOTIFICATION_ID, buildNotification())
+        if (PlayerController.pendingPlay) {
+            PlayerController.pendingPlay = false
+            playCurrent()
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -458,7 +465,7 @@ class PlaybackService : Service() {
         builder
             .setContentTitle(song?.title ?: "lightMusic")
             .setContentText(song?.artist ?: "Ready")
-            .setSmallIcon(R.drawable.ic_launcher)
+            .setSmallIcon(android.R.drawable.ic_media_play)
             .setContentIntent(openIntent)
             .setOngoing(PlayerController.isPlaying)
             .setVisibility(Notification.VISIBILITY_PUBLIC)

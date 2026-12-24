@@ -78,6 +78,7 @@ class MainActivity : Activity(), PlayerController.Listener {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        installCrashLogger()
         settings = Settings(this)
         session = SessionStore.load(this)
         OAuth.onRefreshed = { refreshed -> SessionStore.save(this, refreshed) }
@@ -113,6 +114,34 @@ class MainActivity : Activity(), PlayerController.Listener {
         handler.removeCallbacks(tick)
         if (PlayerController.listener === this) PlayerController.listener = null
         super.onDestroy()
+    }
+
+    private fun installCrashLogger() {
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, error ->
+            try {
+                val log = java.io.StringWriter()
+                error.printStackTrace(java.io.PrintWriter(log))
+                File(filesDir, "crash.txt").writeText(
+                    "${java.util.Date()}\n$log"
+                )
+            } catch (e: Exception) {
+                // ignore
+            }
+            previous?.uncaughtException(thread, error)
+        }
+        val crashFile = File(filesDir, "crash.txt")
+        if (crashFile.exists()) {
+            val text = crashFile.readText()
+            crashFile.delete()
+            handler.post {
+                AlertDialog.Builder(this)
+                    .setTitle("Last crash")
+                    .setMessage(text.take(3000))
+                    .setPositiveButton("OK", null)
+                    .show()
+            }
+        }
     }
 
     private val tick = object : Runnable {
